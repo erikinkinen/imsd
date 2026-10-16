@@ -158,7 +158,7 @@ extern "C" Configuration CrafterBuildProject(std::span<const std::string_view> a
     }
 
     // imsd-core — the engine as a static library of pure C++ modules (SIP,
-    // SDP, later AKA/IPsec/media/engine). Deliberately GLib-free so every
+    // SDP, SMS, AKA/IPsec/QMI/engine). Deliberately GLib-free so every
     // piece is unit-testable without a bus or a phone.
     static auto Core = std::make_unique<Configuration>();
     Core->path = "./";
@@ -167,7 +167,7 @@ extern "C" Configuration CrafterBuildProject(std::span<const std::string_view> a
     ApplyStandardArgs(*Core, args);
     Core->type = ConfigurationType::LibraryStatic;
     {
-        std::array<fs::path, 9> ifaces = {
+        std::array<fs::path, 10> ifaces = {
             "interfaces/Imsd",
             "interfaces/Imsd-Util",
             "interfaces/Imsd-Aka",
@@ -175,6 +175,7 @@ extern "C" Configuration CrafterBuildProject(std::span<const std::string_view> a
             "interfaces/Imsd-Qmi",
             "interfaces/Imsd-Sip",
             "interfaces/Imsd-Sdp",
+            "interfaces/Imsd-Sms",
             "interfaces/Imsd-Messages",
             "interfaces/Imsd-Engine",
         };
@@ -226,6 +227,7 @@ extern "C" Configuration CrafterBuildProject(std::span<const std::string_view> a
     cfg.AddTest("Engine").Dependencies({ Core.get() });
     cfg.AddTest("Sip").Dependencies({ Core.get() });
     cfg.AddTest("Sdp").Dependencies({ Core.get() });
+    cfg.AddTest("Sms").Dependencies({ Core.get() });
 
     LintRules::AddRules(cfg);
 

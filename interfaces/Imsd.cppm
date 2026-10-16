@@ -12,5 +12,6 @@ export import :Ipsec;
 export import :Qmi;
 export import :Sip;
 export import :Sdp;
+export import :Sms;
 export import :Messages;
 export import :Engine;

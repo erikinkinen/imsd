@@ -37,10 +37,11 @@ PipeWire. The verified device/carrier combinations are in the README.
 | Path | What it is |
 |---|---|
 | `project.cpp` | The canonical build description, for [Crafter Build](https://forgejo.catcrafts.net/Catcrafts/Crafter.Build). Chooses the product by `--product=`. |
-| `interfaces/Imsd.cppm` | The primary module interface of `imsd-core`: `export import`s the eight partitions below. |
+| `interfaces/Imsd.cppm` | The primary module interface of `imsd-core`: `export import`s the nine partitions below. |
 | `interfaces/Imsd-Util.cppm` | `imsd::util` — SIP tokens, IPv6 host/port formatting, the RFC 5952 §4 IPv6 text (`CanonicalIp6`/`CanonicalAddr`; an IPv4-mapped address spelled in hex stays hex, where §5 and `inet_ntop` write it dotted) and the comma-separated address-list parser (`ParseAddressList`), hex/base64, MD5 (RFC 1321), the fixed protected ports `PortUc`/`PortUs` (45061/45062). |
 | `interfaces/Imsd-Sip.cppm` | `imsd::sip` — SIP as a text layer plus TCP framing: header extraction, status codes, the granted lifetime, `ResponseOf` transaction matching. Not a full RFC 3261 parser, deliberately. |
 | `interfaces/Imsd-Sdp.cppm` | `imsd::sdp` — SDP offer/answer: the AMR-WB + AMR + telephone-event offer (optional IR.92 preconditions; `OfferedTelephoneEventPt` names its telephone-event numbers), the parser the media plane needs (the codec, its payload type and mode, and the telephone-event payload type the m-line lists at that codec's clock), `BuildAnswer` for the terminating side, the `CODECS` override. |
+| `interfaces/Imsd-Sms.cppm` | `imsd::sms` — the short message codecs SMS over IP rides on (TS 24.341 carries the bytes a 2G/3G phone puts in an RP-DATA, in a SIP MESSAGE body): the GSM 7-bit default alphabet with its extension table and the septet packing, UCS-2 (TS 23.038); the SM-TL PDUs (TS 23.040: SMS-SUBMIT built, one per segment with the concatenation header when the text needs more than one; SMS-DELIVER, SMS-STATUS-REPORT and SMS-SUBMIT-REPORT parsed; the SMS-DELIVER-REPORT that acknowledges a delivery; the user-data header — concatenation, application ports — and the `Reassembler` of a concatenated message); the SM-RL messages (TS 24.011: RP-DATA, RP-ACK, RP-ERROR in both directions, the cause values); EF_SMSP (TS 31.102 §4.2.27), where the (U)SIM names the service centre, and qmicli's hex dump of it. Byte-level only: no SIP, no clock, no I/O. |
 | `interfaces/Imsd-Aka.cppm` | `imsd::aka` — USIM AKA glue: the AKAv1-MD5 digest (RFC 3310), IMPI/IMPU/realm from IMSI + MCC/MNC, parsers for `qmicli --uim-get-card-status` and `mmcli` output, the AUTHENTICATE APDU and its response. |
 | `interfaces/Imsd-Ipsec.cppm` | `imsd::ipsec` — the two ESP SA pairs (TS 33.203) as `ip xfrm` argv lists, the Security-Server mechanism selection, and the reader that reconstructs SPIs/ports from `ip xfrm state`/`policy` text for a warm resume, and (1.0.0) `SaPeer`, the P-CSCF the kernel's pair is to, read from the `dir out` policies that carry imsd's fingerprint, `OwnXfrmDeleteCommands`, the deletes by exact key of what two rules select — the policies carrying imsd's fingerprint and the reqid-1/2 transport-mode ESP states in their direction or on the UE's ims-PDN address, whoever installed them (§12), and `FileNamesAnotherPair`, whether a state file's `spi_uc`/`spi_us` name the kernel's pair (unknown on either side decides nothing). |
 | `interfaces/Imsd-Messages.cppm` | `imsd::msg` — every SIP request and response imsd sends, built from an explicit `Context` and per-request variables so the builders are pure functions; byte-pinned by `tests/Messages`. Also `IsEmergency`. |
@@ -52,7 +53,7 @@ PipeWire. The verified device/carrier combinations are in the README.
 | `implementations/pcscf.cpp` | `imsd-pcscf`, the P-CSCF reader: the AF_QIPCRTR socket, the WDS service lookup and the Bind Mux Data Port / Set IP Family / Get Current Settings sequence around `Imsd:Qmi` (plus Get Profile Settings with `--profile`, Get Packet Service Status with `-v`). std + POSIX + the Linux QRTR UAPI (`<linux/qrtr.h>`), no GLib; never Start/Stop Network. |
 | `implementations/dialerd.cpp` | `imsd-dialerd`, the Plasma Mobile session-bus backend (`org.kde.telephony.*`). |
 | `implementations/ofonod.cpp` | `imsd-ofonod`, the GNOME Calls system-bus backend (`org.ofono`). |
-| `tests/<Suite>/main.cpp` | The eight unit-test suites: `Util`, `Aka`, `Ipsec`, `Qmi`, `Messages`, `Engine`, `Sip`, `Sdp`. |
+| `tests/<Suite>/main.cpp` | The nine unit-test suites: `Util`, `Aka`, `Ipsec`, `Qmi`, `Messages`, `Engine`, `Sip`, `Sdp`, `Sms`. |
 | `packaging/` | systemd units, the bring-up and upgrade scripts, D-Bus and polkit policies, presets, the gschema override, `APKBUILD.binary` and the CI helpers (§9). |
 | `.forgejo/workflows/package.yml` | CI: builds the aarch64 apks on every push to `main` and publishes them to the Forgejo Alpine registry (§9.4). |
 | `bin/`, `build/` | crafter-build's outputs and intermediates. Ignored. |
@@ -68,7 +69,7 @@ in every source but the re-exporting `Imsd.cppm`, clang + libc++ + lld.
 
 | Product | Kind | Built from | Links | Notes |
 |---|---|---|---|---|
-| `imsd-core` | static library | the `Imsd` module and its eight partitions | — | Pure `import std` C++, no GLib, no I/O side effects: every message, digest, SA command and call-state decision is here and unit-testable on any dev box without a bus, a modem or a phone. |
+| `imsd-core` | static library | the `Imsd` module and its nine partitions | — | Pure `import std` C++, no GLib, no I/O side effects: every message, digest, SA command and call-state decision is here and unit-testable on any dev box without a bus, a modem or a phone. |
 | `imsd` | executable | `implementations/main.cpp` | `imsd-core`, `imsd-bus`, gio-2.0, pthread | The daemon. Default product. |
 | `imsd-bus` | static library | `interfaces/ImsdBus.cppm` | gio-2.0 | The polkit gate (`net.catcrafts.IMS1.Voice`) imsd and imsd-ofonod both link. A translation daemon that runs as root on the system bus reaches imsd as root, which polkit always allows, so it gates its own callers through this or it is a bypass. |
 | `imsd-media` | executable | `implementations/media.cpp` | `-ldl -lpthread` | The RTP/AMR data plane, spawned once per call. No GLib, no core. A separate process for crash isolation and for the far-end-hangup exit-code contract (§7.6). `-- --product=media`. |
@@ -165,7 +166,7 @@ crafter-build -- --product=media    # bin/imsd-media-…/imsd-media
 crafter-build -- --product=dialerd  # bin/imsd-dialerd-…/imsd-dialerd
 crafter-build -- --product=ofonod   # bin/imsd-ofonod-…/imsd-ofonod
 crafter-build -- --product=pcscf    # bin/imsd-pcscf-…/imsd-pcscf
-crafter-build test                  # the eight unit-test suites
+crafter-build test                  # the nine unit-test suites
 crafter-build lint                  # the house-style rules (§4.2, §6)
 ```
 
@@ -237,11 +238,11 @@ releases. This is the flow CI runs (§9.4).
 
 ## 5. Tests
 
-`crafter-build test` runs the eight suites. Each suite
+`crafter-build test` runs the nine suites. Each suite
 is a plain `main()` with a `Check(bool, message)` counter: failures print
 `FAIL: …`, success prints `<Suite>: all tests passed`, and the exit status is
 the failure count for seven suites — non-zero short of a multiple of 256 — and
-1 for `Engine`. `crafter-build test` ending in `8 passed`, on every
+1 for `Engine` and `Sms`. `crafter-build test` ending in `9 passed`, on every
 commit of a range (§11), is the project's definition of green.
 
 What the suites pin:
@@ -285,6 +286,26 @@ What the suites pin:
 - `Sdp` — the offer's exact bytes, the parser (the telephone-event payload
   type at the chosen codec's clock among it), `BuildAnswer` at the offer's
   own payload types and octet-align mode, the `CODECS` override.
+- `Sms` — the short message codecs byte for byte: the GSM 7-bit alphabet,
+  its extension table and the septet packing (the classic "hellohello"
+  vector), UCS-2 with surrogate pairs (and U+0000 as U+FFFD), the address fields (international,
+  a short code, `*`/`#`, an alphanumeric sender), SMS-SUBMIT (the classic
+  tutorial PDU, UCS-2, the concatenated pair for a 161-character text, an
+  escape pair and a surrogate pair kept whole at a segment boundary, the
+  160/70-character fits), SMS-DELIVER (the classic "How are you?" PDU; a
+  header with fill bits, a 16-bit concatenation reference, class 0,
+  port-addressed 8-bit data, a negative time zone — the vectors
+  cross-generated by the fp6 journal's Python reference,
+  `utilities/smsref.py` — and short user data, the 'Test' vector with its
+  TP-UDL raised by hand), the DCS groups, SMS-STATUS-REPORT (its TP-ST as
+  TS 23.040 9.2.3.15 has the MS read it: every reserved value, bit 7 set
+  among them, as "Service Rejected") and
+  SMS-SUBMIT-REPORT, RP-DATA / RP-ACK / RP-ERROR both ways (a type read
+  against its direction refused), EF_SMSP on the KPN SIM's record (dev
+  phone, 2026-10-16) straight from qmicli's dump, and the `Reassembler`
+  (segments out of order, a lone message, a set dropped by `Purge`, a
+  surrogate pair and an escape pair split across two segments whole
+  again).
 - `Engine` — the call state machine driven through recorded network dialogs
   (reliable 18x/PRACK, 2xx ACK + media start, far-end hangup, CANCEL/answer
   races, busy/error finals, the terminating side's 100/180/200/486/487/488,
@@ -1574,7 +1595,7 @@ only the imsd side of its bus choice.
   not override the identity from the environment.
 - **One change, one commit; a fix goes into the commit that introduced the
   problem** while a range is unpublished (rebase), never as a follow-up on
-  top. Every commit of a range builds and passes the eight suites on its own.
+  top. Every commit of a range builds and passes the nine suites on its own.
 - **Keep `make-bin-tarball.sh`'s file list and `APKBUILD.binary`'s
   `package()` in sync** when a packaged file is added.
 - **The README and this file follow the code in the same commit.** A new

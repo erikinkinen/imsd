@@ -2448,10 +2448,7 @@ private:
         // journal is the only place the payload survives until real SMSoIP
         // handling exists.
         if (method == "NOTIFY" || method == "MESSAGE") {
-            std::size_t at = msg.find("\r\n\r\n");
-            std::string_view body = at == std::string::npos
-                ? std::string_view{}
-                : std::string_view(msg).substr(at + 4);
+            std::string_view body = imsd::sip::Body(msg);
             if (method == "MESSAGE") Log(std::format("MESSAGE from {} ({} bytes):\n{}", imsd::sip::CallerId(msg), body.size(), body));
             else if (auto ev = imsd::sip::Header(msg, "Event"); ev && ev->starts_with("reg")) {
                 Log(std::format("reg-event NOTIFY ({} bytes):\n{}", body.size(), body));

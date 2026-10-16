@@ -19,7 +19,21 @@
 // fresh backoffs, the throttle schedule, Retry-After, which waits a Dial
 // may cut short, when the old registration counts as gone, the holds a
 // restart takes over (Holds/Restore), and a binding the network terminated
-// (OnBindingTerminated). Pure reducers, no I/O.
+// (OnBindingTerminated). Then SMS over IP: SmsOutbound through a
+// submission (the MESSAGE with the RP-DATA, its 202, the RP-ACK -> sent; a
+// refused final, an RP-ERROR with its cause, the final's wait and the
+// report's running out, a failed send, two segments with consecutive
+// RP-MR/TP-MR, a
+// destination that is no number, no service centre, a submit report before
+// the MESSAGE's own final, a text past 255 segments) and OnSmsMessage (a
+// delivery with no gateway for its report, a
+// delivered message to the bus and its RP-ACK to the IP-SM-GW with
+// In-Reply-To, a concatenated pair whole once, a status report, a submit
+// report routed to the message in flight, 488 for one that is not ours, an
+// unusable TPDU acknowledged with an RP-ERROR, a body that is no RP
+// message, a page-mode text 200'd and logged), and RecentTransactions (a
+// retransmitted request gets its final again, for 32 s; no branch, no
+// match). Pure reducers, no I/O.
 import std;
 import Imsd;
 
@@ -1221,6 +1235,364 @@ int main() {
             Check(!u.Reconnectable() && freshAt(u, 1000, 1000 + 21 * 60), "a throttled bring-up: the next fresh attempt in 21 min, nothing meanwhile");
             u.OnDial();
             Check(freshAt(u, 1000, 1000 + 21 * 60), "…a Dial changes nothing");
+        }
+    }
+
+    // ---- SMS over IP: SmsOutbound and OnSmsMessage (TS 24.341) ----------
+    {
+        using namespace imsd::sms;
+        auto hasSms = [](const std::vector<SmsAction>& a, SmsAction::Type t) { for (const auto& x : a) if (x.type == t) return true; return false; };
+        auto findSms = [](const std::vector<SmsAction>& a, SmsAction::Type t) -> const SmsAction* { for (const auto& x : a) if (x.type == t) return &x; return nullptr; };
+        auto bodyRp = [](std::string_view msg) {
+            std::string_view body = imsd::sip::Body(msg);
+            return ParseRp(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(body.data()), body.size()), false);   // lint-disable-line no-char-pointer
+        };
+        auto final = [](std::string_view callid, int code, std::string_view text) { return std::format("SIP/2.0 {} {}\r\nCall-ID: {}\r\nCSeq: 1 MESSAGE\r\nContent-Length: 0\r\n\r\n", code, text, callid); };
+        const auto kpnSc = *imsd::util::FromHex("07911356131313f3");
+        Context c = MakeCtx();
+        c.aor = "sip:+31611111111@ims.mnc001.mcc001.3gppnetwork.org";
+        const SmsOutbound::Params p{"+31612345678", "Hello", "sip:+31653131313@ims.mnc001.mcc001.3gppnetwork.org;user=phone", kpnSc, 10, 20, 0x2A, 0xA9, false};
+
+        // a one-segment message: MESSAGE, 202, RP-ACK -> sent
+        {
+            imsd::util::Rng rng(71);
+            SmsOutbound m(c, rng, "ims-sms-1", p);
+            auto a = m.Start(100.0);
+            const auto* sent = findSms(a, SmsAction::Type::SendClient);
+            Check(sent && sent->text.starts_with("MESSAGE sip:+31653131313@ims.mnc001.mcc001.3gppnetwork.org;user=phone SIP/2.0\r\n"), "outbound: the MESSAGE goes to the SC's PSI");
+            Check(m.State() == SmsOutbound::Phase::Sending && m.Deadline() == 100.0 + SmsSendTimeout, "outbound: sending, the 32 s wait for the final armed");
+            if (!sent) return 1;
+            const std::string callid(imsd::sip::Header(sent->text, "Call-ID").value_or(""));
+            auto rp = bodyRp(sent->text);
+            Check(rp && rp->type == RpType::DataMo && rp->mr == 20 && rp->sc && rp->sc->Number() == "+31653131313", "outbound: the body is an RP-DATA to the SC with RP-MR 20");
+            Check(rp && rp->tpdu.size() > 2 && rp->tpdu[1] == 10 && (rp->tpdu[0] & 0x03) == 1 && (rp->tpdu[0] & 0x10), "outbound: an SMS-SUBMIT with TP-MR 10 and a TP-VP");
+            Check(m.TpMrs() == std::vector<std::uint8_t>{10} && m.Segments() == 1, "outbound: one segment");
+            Check(m.OwnsResponse(final(callid, 202, "Accepted")) && !m.OwnsResponse(final("other", 202, "Accepted")), "outbound: owns its own MESSAGE's final only");
+            auto b = m.OnResponse(final(callid, 202, "Accepted"), 202, 101.0);
+            Check(m.State() == SmsOutbound::Phase::AwaitingReport && m.Deadline() == 101.0 + SmsReportTimeout && !hasSms(b, SmsAction::Type::State), "outbound: 202 -> awaiting the submit report, its 40 s wait armed");
+            Check(SmsSendTimeout == 32.0 && SmsReportTimeout == 40.0, "outbound: the wait for the final is 32 s, the one for the submit report 40 s");
+            Check(m.OwnsReport(callid, std::nullopt) && !m.OwnsReport("x@y", 20) && m.OwnsReport("", 20) && !m.OwnsReport("", 21), "outbound: a report is matched by In-Reply-To, else by RP-MR");
+            Check(m.OwnsReport(std::format("x@y, {}", callid), std::nullopt) && m.OwnsReport(std::format("{},x@y", callid), 21) && m.OwnsReport(std::format("z@w , {} ,x@y", callid), 21) && m.OwnsReport(std::format("z@w\t,\t{}", callid), 21) && !m.OwnsReport("x@y, z@w", 20) && !m.OwnsReport(callid + "x", 20) && !m.OwnsReport("x" + callid, 20), "outbound: of an In-Reply-To that lists Call-IDs, ours among them is ours");
+            Rp ack{RpType::AckMt, 20, std::nullopt, *imsd::util::FromHex("010062016122050080"), std::nullopt, std::nullopt};
+            auto d = m.OnReport(ack, 102.0);
+            const auto* st = findSms(d, SmsAction::Type::State);
+            Check(st && st->state == "sent" && st->id == "ims-sms-1" && st->reason.contains("22:50:00+02:00") && m.Done() && m.Deadline() == 0, "outbound: the RP-ACK ends the message as sent, with the SC's time stamp");
+        }
+        // the final refuses it
+        {
+            imsd::util::Rng rng(72);
+            SmsOutbound m(c, rng, "ims-sms-2", p);
+            auto a = m.Start(0.0);
+            const std::string callid(imsd::sip::Header(findSms(a, SmsAction::Type::SendClient)->text, "Call-ID").value_or(""));
+            auto b = m.OnResponse(std::format("SIP/2.0 403 Forbidden\r\nCall-ID: {}\r\nCSeq: 1 MESSAGE\r\nWarning: 399 x \"no\"\r\nContent-Length: 0\r\n\r\n", callid), 403, 1.0);
+            const auto* st = findSms(b, SmsAction::Type::State);
+            Check(st && st->state == "failed" && st->reason.contains("403 Forbidden") && st->reason.contains("Warning") && m.Done(), "outbound: a refused MESSAGE fails the message with the refusal");
+        }
+        // a provisional keeps it waiting; the RP-ERROR fails it with the cause
+        {
+            imsd::util::Rng rng(73);
+            SmsOutbound m(c, rng, "ims-sms-3", p);
+            auto a = m.Start(0.0);
+            const std::string callid(imsd::sip::Header(findSms(a, SmsAction::Type::SendClient)->text, "Call-ID").value_or(""));
+            m.OnResponse(final(callid, 100, "Trying"), 100, 5.0);
+            Check(m.State() == SmsOutbound::Phase::Sending && m.Deadline() == 5.0 + SmsSendTimeout, "outbound: a provisional starts the 32 s wait over");
+            m.OnResponse(final(callid, 200, "OK"), 200, 6.0);
+            Rp err{RpType::ErrorMt, 20, std::nullopt, *imsd::util::FromHex("01c30062016122050080"), 28, std::nullopt};
+            auto b = m.OnReport(err, 7.0);
+            const auto* st = findSms(b, SmsAction::Type::State);
+            Check(st && st->state == "failed" && st->reason.contains("RP cause 28 (unidentified subscriber)") && st->reason.contains("TP-FCS 0xc3 (invalid SME address)"), "outbound: an RP-ERROR fails the message with its cause and TP-FCS");
+        }
+        // timeouts and a failed send
+        {
+            imsd::util::Rng rng(74);
+            SmsOutbound m(c, rng, "ims-sms-4", p);
+            m.Start(0.0);
+            auto a = m.OnDeadline();
+            const auto* st = findSms(a, SmsAction::Type::State);
+            Check(st && st->state == "failed" && st->reason.contains("no answer to the MESSAGE"), "outbound: no final within the wait fails it");
+            imsd::util::Rng rng2(75);
+            SmsOutbound m2(c, rng2, "ims-sms-5", p);
+            auto b = m2.Start(0.0);
+            const std::string callid(imsd::sip::Header(findSms(b, SmsAction::Type::SendClient)->text, "Call-ID").value_or(""));
+            m2.OnResponse(final(callid, 202, "Accepted"), 202, 1.0);
+            auto d = m2.OnDeadline();
+            st = findSms(d, SmsAction::Type::State);
+            Check(st && st->state == "failed" && st->reason.contains("no submit report"), "outbound: no submit report within its wait fails it");
+            imsd::util::Rng rng3(76);
+            SmsOutbound m3(c, rng3, "ims-sms-6", p);
+            m3.Start(0.0);
+            auto e = m3.OnSendFailed();
+            st = findSms(e, SmsAction::Type::State);
+            Check(st && st->state == "failed" && st->reason.contains("flow to the P-CSCF is down"), "outbound: a failed send fails it");
+        }
+        // two segments: the second goes after the first's RP-ACK, with the next RP-MR and TP-MR
+        {
+            imsd::util::Rng rng(77);
+            SmsOutbound::Params pl = p;
+            pl.text = std::string(200, 'x');
+            SmsOutbound m(c, rng, "ims-sms-7", pl);
+            auto a = m.Start(0.0);
+            Check(m.Segments() == 2 && m.TpMrs() == std::vector<std::uint8_t>{10, 11}, "outbound: 200 characters are two segments with consecutive TP-MRs");
+            const std::string callid(imsd::sip::Header(findSms(a, SmsAction::Type::SendClient)->text, "Call-ID").value_or(""));
+            m.OnResponse(final(callid, 202, "Accepted"), 202, 1.0);
+            auto b = m.OnReport(Rp{RpType::AckMt, 20, std::nullopt, {}, std::nullopt, std::nullopt}, 2.0);
+            const auto* second = findSms(b, SmsAction::Type::SendClient);
+            Check(second && !hasSms(b, SmsAction::Type::State) && m.State() == SmsOutbound::Phase::Sending, "outbound: the first RP-ACK sends the second segment");
+            if (!second) return 1;
+            const std::string callid2(imsd::sip::Header(second->text, "Call-ID").value_or(""));
+            Check(callid2 != callid, "outbound: a Call-ID of its own per segment");
+            auto rp = bodyRp(second->text);
+            Check(rp && rp->mr == 21 && rp->tpdu[1] == 11 && (rp->tpdu[0] & 0x40), "outbound: segment 2 has RP-MR 21, TP-MR 11 and a user-data header");
+            Check(m.OwnsReport("", 21) && !m.OwnsReport("", 20), "outbound: the report in flight is the second segment's");
+            m.OnResponse(final(callid2, 202, "Accepted"), 202, 3.0);
+            auto d = m.OnReport(Rp{RpType::AckMt, 21, std::nullopt, {}, std::nullopt, std::nullopt}, 4.0);
+            const auto* st = findSms(d, SmsAction::Type::State);
+            Check(st && st->state == "sent" && st->reason.contains("2 segment(s)") && m.Done(), "outbound: the second RP-ACK ends the message as sent");
+        }
+        // unsendable
+        {
+            imsd::util::Rng rng(78);
+            SmsOutbound::Params bad = p;
+            bad.number = "nobody";
+            SmsOutbound m(c, rng, "ims-sms-8", bad);
+            auto a = m.Start(0.0);
+            const auto* st = findSms(a, SmsAction::Type::State);
+            Check(st && st->state == "failed" && st->reason == "'nobody' is not a number" && m.Done() && !hasSms(a, SmsAction::Type::SendClient), "outbound: a destination that is no number fails at once");
+            SmsOutbound::Params longNumber = p;
+            longNumber.number = "+" + std::string(21, '3');
+            imsd::util::Rng rngL(80);
+            SmsOutbound mL(c, rngL, "ims-sms-10", longNumber);
+            auto l = mL.Start(0.0);
+            st = findSms(l, SmsAction::Type::State);
+            Check(st && st->state == "failed" && st->reason.contains("is not a number") && !hasSms(l, SmsAction::Type::SendClient), "outbound: a destination of more than 20 digits is no number, not a text that does not fit");
+            SmsOutbound::Params noSc = p;
+            noSc.scAddress.clear();
+            imsd::util::Rng rng2(79);
+            SmsOutbound m2(c, rng2, "ims-sms-9", noSc);
+            auto b = m2.Start(0.0);
+            st = findSms(b, SmsAction::Type::State);
+            Check(st && st->state == "failed" && st->reason.contains("no service centre"), "outbound: no service centre fails at once");
+        }
+
+        // inbound MESSAGEs, as the IP-SM-GW sends them
+        auto inbound = [](std::string_view bodyHex, std::string_view extraHeaders = "") {
+            auto b = *imsd::util::FromHex(bodyHex);
+            return std::format("MESSAGE sip:+31611111111@ims.mnc001.mcc001.3gppnetwork.org SIP/2.0\r\nVia: SIP/2.0/TCP [2001:db8::105]:6000;branch=z9hG4bKn1\r\nFrom: <sip:ipsmgw@ims.mnc001.mcc001.3gppnetwork.org>;tag=N1\r\nTo: <sip:+31611111111@ims.mnc001.mcc001.3gppnetwork.org>\r\nCall-ID: in-{}@net\r\nCSeq: 1 MESSAGE\r\nP-Asserted-Identity: <sip:ipsmgw@ims.mnc001.mcc001.3gppnetwork.org>\r\n{}Content-Type: application/vnd.3gpp.sms\r\nContent-Length: {}\r\n\r\n{}", bodyHex.substr(0, 6), extraHeaders, b.size(), std::string(b.begin(), b.end()));
+        };
+        // a delivered short message: 200, the bus, the RP-ACK to the IP-SM-GW
+        {
+            imsd::util::Rng rng(80);
+            Reassembler re;
+            auto r = OnSmsMessage(c, rng, inbound("011107911356131313F3001E040B911346610089F60000208062917314080CC8F71D14969741F977FD07"), re, nullptr, 50.0);
+            Check(r.response.starts_with("SIP/2.0 200 OK\r\n") && r.response.contains("Call-ID: in-011107@net\r\n"), "inbound: the MESSAGE is answered 200");
+            const auto* rec = findSms(r.actions, SmsAction::Type::Received);
+            Check(rec && rec->received.from == "+31641600986" && rec->received.text == "How are you?" && rec->received.sc == "+31653131313" && rec->received.scts == "2002-08-26T19:37:41-00:00" && rec->received.segments == 1 && rec->received.tpdu.size() == 30, "inbound: the message reaches the bus");
+            Check(std::ranges::find_if(r.actions, [](const SmsAction& x) { return x.type == SmsAction::Type::Received; }) < std::ranges::find_if(r.actions, [](const SmsAction& x) { return x.type == SmsAction::Type::SendClient; }), "inbound: the message is handed over before its report leaves");
+            const auto* rep = findSms(r.actions, SmsAction::Type::SendClient);
+            Check(rep && rep->text.starts_with("MESSAGE sip:ipsmgw@ims.mnc001.mcc001.3gppnetwork.org SIP/2.0\r\n") && rep->text.contains("\r\nIn-Reply-To: in-011107@net\r\n"), "inbound: the delivery report goes to the P-Asserted-Identity, In-Reply-To the delivered MESSAGE");
+            Check(rep && imsd::sip::Body(rep->text) == std::string("\x02\x11\x41\x02\x00\x00", 6) && imsd::sip::Header(rep->text, "Call-ID") == r.reportCallId, "inbound: the report is an RP-ACK with the SMS-DELIVER-REPORT, RP-MR echoed");
+            std::string other = inbound("011207911356131313F3001E040B911346610089F60000208062917314080CC8F71D14969741F977FD07");
+            other.replace(other.find("From: <sip:ipsmgw@"), 18, "From: <sip:someone@");
+            auto ro = OnSmsMessage(c, rng, other, re, nullptr, 51.0);
+            const auto* repo = findSms(ro.actions, SmsAction::Type::SendClient);
+            Check(repo && repo->text.starts_with("MESSAGE sip:ipsmgw@ims.mnc001.mcc001.3gppnetwork.org SIP/2.0\r\n"), "inbound: with a From that names another, the report still goes to the P-Asserted-Identity");
+        }
+        // a Call-ID the delivery report cannot carry — a byte up to 0x20 in it (but an LF, which ends the line) or a DEL: no In-Reply-To, the message and its report as ever
+        for (int b = 0; b <= 0x7F; b++) {
+            if ((b > 0x20 && b != 0x7F) || b == 0x0A) continue;
+            imsd::util::Rng rng(80);
+            Reassembler re;
+            std::string req = inbound("011107911356131313F3001E040B911346610089F60000208062917314080CC8F71D14969741F977FD07");
+            req.replace(req.find("in-011107@net"), 13, std::string("in-0111") + static_cast<char>(b) + "Route:x@net");
+            auto r = OnSmsMessage(c, rng, req, re, nullptr, 52.0);
+            const auto* rep = findSms(r.actions, SmsAction::Type::SendClient);
+            Check(rep && hasSms(r.actions, SmsAction::Type::Received) && !rep->text.contains("In-Reply-To") && !rep->text.contains("Route:x") && imsd::sip::Body(rep->text) == std::string("\x02\x11\x41\x02\x00\x00", 6), std::format("inbound: a Call-ID with the byte 0x{:02x} in it is not written into the delivery report's In-Reply-To", b));
+        }
+        // a submit report whose In-Reply-To comes in two rows, ours in the first or in the second: the rows are one list
+        for (bool first : {true, false}) {
+            imsd::util::Rng rng(92);
+            Reassembler re;
+            SmsOutbound m(c, rng, "ims-sms-19", p);
+            auto a = m.Start(0.0);
+            const std::string callid(imsd::sip::Header(findSms(a, SmsAction::Type::SendClient)->text, "Call-ID").value_or(""));
+            m.OnResponse(final(callid, 202, "Accepted"), 202, 1.0);
+            auto r = OnSmsMessage(c, rng, inbound("0314", first ? std::format("In-Reply-To: {}\r\nIn-Reply-To: x@y\r\n", callid) : std::format("In-Reply-To: x@y\r\nIn-Reply-To: {}\r\n", callid)), re, &m, 2.0);
+            const auto* st = findSms(r.actions, SmsAction::Type::State);
+            Check(r.response.starts_with("SIP/2.0 200 OK") && st && st->state == "sent" && m.Done(), std::format("inbound: a submit report whose In-Reply-To rows list ours in the {} reaches the message in flight", first ? "first" : "second"));
+        }
+        // a header name spelled inside the body (8-bit data): the report goes to the header's From, not there
+        {
+            imsd::util::Rng rng(83);
+            Reassembler re;
+            std::string req = inbound("011107911356131313F30035040B911346610089F6000420806291731408220A502D41737365727465642D4964656E746974793A203C7369703A6576696C40783E");
+            const auto pai = req.find("P-Asserted-Identity:");   // without the header, a body line would be the first match
+            if (pai != std::string::npos) req.erase(pai, req.find("\r\n", pai) + 2 - pai);
+            auto r = OnSmsMessage(c, rng, req, re, nullptr, 52.0);
+            const auto* rec = findSms(r.actions, SmsAction::Type::Received);
+            const auto* rep = findSms(r.actions, SmsAction::Type::SendClient);
+            Check(rec && rec->received.data.size() == 34 && rep && rep->text.starts_with("MESSAGE sip:ipsmgw@ims.mnc001.mcc001.3gppnetwork.org SIP/2.0\r\n") && !rep->text.contains("evil"), "inbound: a header name in the body picks neither the report's target nor anything else");
+        }
+        // two segments: the message only once whole, each segment acknowledged
+        {
+            imsd::util::Rng rng(81);
+            Reassembler re;
+            auto r2 = OnSmsMessage(c, rng, inbound("011207911356131313F3001E440B911316325476F80000620161220500800C0500037B02028442A15008"), re, nullptr, 60.0);
+            Check(!hasSms(r2.actions, SmsAction::Type::Received) && hasSms(r2.actions, SmsAction::Type::SendClient) && re.Pending() == 1, "inbound: segment 2/2 first: acknowledged, nothing to the bus yet");
+            const std::string seg1 = "440B911316325476F8000062016122050080A00500037B020182C16030180C0683C16030180C0683C16030180C0683C16030180C0683C16030180C0683C16030180C0683C16030180C0683C16030180C0683C16030180C0683C16030180C0683C16030180C0683C16030180C0683C16030180C0683C16030180C0683C16030180C0683C16030180C0683C16030180C0683C16030180C0683C16030180C0683";
+            auto r1 = OnSmsMessage(c, rng, inbound(std::format("011307911356131313F300{:02X}{}", seg1.size() / 2, seg1)), re, nullptr, 61.0);
+            const auto* rec = findSms(r1.actions, SmsAction::Type::Received);
+            Check(rec && rec->received.text == std::string(153, 'A') + "BBBBB" && rec->received.segments == 2 && re.Pending() == 0, "inbound: segment 1/2 completes the message");
+            Check(hasSms(r1.actions, SmsAction::Type::SendClient), "inbound: segment 1/2 acknowledged too");
+        }
+        // a UCS-2 surrogate pair split across the two segments: the bus text is whole
+        {
+            auto rep = [](std::string_view x, int n) { std::string o; for (int i = 0; i < n; i++) o += x; return o; };
+            imsd::util::Rng rng(82);
+            Reassembler re;
+            const std::string u1 = "440B911316325476F80008620161220500808C0500032A0201" + rep("00FC", 66) + "D83D";
+            const std::string u2 = "440B911316325476F8000862016122050080100500032A0202DE00" + rep("0078", 4);
+            auto a1 = OnSmsMessage(c, rng, inbound(std::format("011407911356131313F300{:02X}{}", u1.size() / 2, u1)), re, nullptr, 62.0);
+            auto a2 = OnSmsMessage(c, rng, inbound(std::format("011507911356131313F300{:02X}{}", u2.size() / 2, u2)), re, nullptr, 63.0);
+            const auto* w = findSms(a2.actions, SmsAction::Type::Received);
+            Check(!hasSms(a1.actions, SmsAction::Type::Received) && w && w->received.text == rep("ü", 66) + "😀xxxx" && w->received.segments == 2 && re.Pending() == 0, "inbound: a surrogate pair split across segments reaches the bus whole");
+        }
+        // a status report
+        {
+            imsd::util::Rng rng(82);
+            Reassembler re;
+            auto r = OnSmsMessage(c, rng, inbound("011207911356131313F30019062A0B911316325476F8620161220500806201612205708000"), re, nullptr, 70.0);
+            const auto* sr = findSms(r.actions, SmsAction::Type::StatusReport);
+            Check(sr && sr->report.mr == 0x2A && sr->report.status == 0 && !hasSms(r.actions, SmsAction::Type::Received) && hasSms(r.actions, SmsAction::Type::SendClient), "inbound: a status report is handed over and acknowledged");
+        }
+        // a submit report before the MESSAGE's own final (the IP-SM-GW's order is its own): taken, the message sent, the late final nobody's
+        {
+            imsd::util::Rng rng(84);
+            Reassembler re;
+            SmsOutbound m(c, rng, "ims-sms-11", p);
+            auto a = m.Start(0.0);
+            const std::string callid(imsd::sip::Header(findSms(a, SmsAction::Type::SendClient)->text, "Call-ID").value_or(""));
+            Check(m.State() == SmsOutbound::Phase::Sending && m.OwnsReport(callid, std::nullopt), "outbound: a report is owned while the MESSAGE's final is still due");
+            auto r = OnSmsMessage(c, rng, inbound("0314", std::format("In-Reply-To: {}\r\n", callid)), re, &m, 1.0);
+            const auto* st = findSms(r.actions, SmsAction::Type::State);
+            Check(r.response.starts_with("SIP/2.0 200 OK") && st && st->state == "sent" && m.Done() && !m.OwnsResponse(final(callid, 202, "Accepted")), "outbound: the early RP-ACK ends the message as sent; the late 202 is nobody's");
+        }
+        // the same with two segments: segment 1's early RP-ACK sends segment 2 under its own Call-ID
+        {
+            imsd::util::Rng rng(85);
+            Reassembler re;
+            SmsOutbound::Params two = p; two.text = std::string(200, 'A');
+            SmsOutbound m(c, rng, "ims-sms-12", two);
+            auto a = m.Start(0.0);
+            const std::string callid1(imsd::sip::Header(findSms(a, SmsAction::Type::SendClient)->text, "Call-ID").value_or(""));
+            auto r = OnSmsMessage(c, rng, inbound("0314", std::format("In-Reply-To: {}\r\n", callid1)), re, &m, 1.0);
+            const auto* seg2 = findSms(r.actions, SmsAction::Type::SendClient);
+            const std::string callid2 = seg2 ? std::string(imsd::sip::Header(seg2->text, "Call-ID").value_or("")) : std::string();
+            Check(seg2 && !callid2.empty() && callid2 != callid1 && m.State() == SmsOutbound::Phase::Sending && !m.OwnsResponse(final(callid1, 202, "Accepted")) && m.OwnsResponse(final(callid2, 202, "Accepted")), "outbound: segment 1's early RP-ACK sends segment 2 under its own Call-ID; segment 1's late 202 is nobody's");
+            // a second report for segment 1 once segment 2 is out: 488, the message untouched
+            auto rs = OnSmsMessage(c, rng, inbound("0314", std::format("In-Reply-To: {}\r\n", callid1)), re, &m, 2.0);
+            Check(rs.response.starts_with("SIP/2.0 488 Not Acceptable Here\r\n") && m.State() == SmsOutbound::Phase::Sending && m.OwnsResponse(final(callid2, 202, "Accepted")), "inbound: a report for segment 1 after segment 2 went out: 488, the message untouched");
+        }
+        // a text past 255 segments to a valid number: failed at once, naming the fit
+        {
+            imsd::util::Rng rng(86);
+            SmsOutbound::Params big = p; big.text = std::string(255 * 153 + 1, 'A');
+            SmsOutbound m(c, rng, "ims-sms-13", big);
+            auto a = m.Start(0.0);
+            const auto* st = findSms(a, SmsAction::Type::State);
+            Check(st && st->state == "failed" && st->reason.contains("does not fit 255 segments") && m.Done() && !hasSms(a, SmsAction::Type::SendClient), "outbound: a text past 255 segments fails at once, naming the fit");
+        }
+        // a delivery with no P-Asserted-Identity and a From without a URI: handed over, no delivery report can go anywhere
+        {
+            imsd::util::Rng rng(87);
+            Reassembler re;
+            std::string msg = inbound("011107911356131313F3001E040B911346610089F60000208062917314080CC8F71D14969741F977FD07");
+            const std::string pai = "P-Asserted-Identity: <sip:ipsmgw@ims.mnc001.mcc001.3gppnetwork.org>\r\n", from = "From: <sip:ipsmgw@ims.mnc001.mcc001.3gppnetwork.org>;tag=N1";
+            const auto i = msg.find(pai), j = msg.find(from);
+            Check(i != std::string::npos && j != std::string::npos, "inbound: the fixture carries the PAI and the From");
+            if (i == std::string::npos || j == std::string::npos) return 1;
+            msg.erase(i, pai.size());
+            msg.replace(msg.find(from), from.size(), "From: anonymous;tag=N1");
+            auto r = OnSmsMessage(c, rng, msg, re, nullptr, 51.0);
+            bool said = false;
+            for (const auto& x : r.actions) if (x.type == SmsAction::Type::Log && x.text.contains("no P-Asserted-Identity or From URI")) said = true;
+            Check(r.response.starts_with("SIP/2.0 200 OK") && hasSms(r.actions, SmsAction::Type::Received) && !hasSms(r.actions, SmsAction::Type::SendClient) && r.reportCallId.empty() && said, "inbound: no gateway for the delivery report — the message handed over, the absence logged");
+        }
+        // a submit report without In-Reply-To: matched by RP-MR to the message in flight
+        {
+            imsd::util::Rng rng(88);
+            Reassembler re;
+            SmsOutbound m(c, rng, "ims-sms-14", p);
+            auto a = m.Start(0.0);
+            const std::string callid(imsd::sip::Header(findSms(a, SmsAction::Type::SendClient)->text, "Call-ID").value_or(""));
+            m.OnResponse(final(callid, 202, "Accepted"), 202, 1.0);
+            auto r = OnSmsMessage(c, rng, inbound("0314"), re, &m, 2.0);
+            const auto* st = findSms(r.actions, SmsAction::Type::State);
+            Check(r.response.starts_with("SIP/2.0 200 OK") && st && st->state == "sent" && m.Done() && r.reportCallId.empty(), "inbound: a submit report without In-Reply-To reaches the message in flight by RP-MR");
+        }
+        // a submit report for the message in flight; one for nobody
+        {
+            imsd::util::Rng rng(83);
+            Reassembler re;
+            SmsOutbound m(c, rng, "ims-sms-10", p);
+            auto a = m.Start(0.0);
+            const std::string callid(imsd::sip::Header(findSms(a, SmsAction::Type::SendClient)->text, "Call-ID").value_or(""));
+            m.OnResponse(final(callid, 202, "Accepted"), 202, 1.0);
+            auto r = OnSmsMessage(c, rng, inbound("0314", std::format("In-Reply-To: {}\r\n", callid)), re, &m, 2.0);
+            const auto* st = findSms(r.actions, SmsAction::Type::State);
+            Check(r.response.starts_with("SIP/2.0 200 OK") && st && st->state == "sent" && m.Done() && r.reportCallId.empty(), "inbound: the submit report reaches the message in flight and is answered 200");
+            auto r2 = OnSmsMessage(c, rng, inbound("0314", "In-Reply-To: nobody@x\r\n"), re, &m, 3.0);
+            Check(r2.response.starts_with("SIP/2.0 488 Not Acceptable Here\r\n") && hasSms(r2.actions, SmsAction::Type::Log), "inbound: a report In-Reply-To a MESSAGE that is not ours: 488");
+            // a report for our own MESSAGE once the message has ended (here: sent): 488, as for a stranger's
+            auto r4 = OnSmsMessage(c, rng, inbound("0314", std::format("In-Reply-To: {}\r\n", callid)), re, &m, 3.5);
+            Check(r4.response.starts_with("SIP/2.0 488 Not Acceptable Here\r\n") && hasSms(r4.actions, SmsAction::Type::Log), "inbound: a report for our own MESSAGE after the message ended: 488");
+            // and once the report's wait ended it (OnDeadline): 488 too
+            SmsOutbound m3(c, rng, "ims-sms-13", p);
+            auto a3 = m3.Start(10.0);
+            const std::string callid3(imsd::sip::Header(findSms(a3, SmsAction::Type::SendClient)->text, "Call-ID").value_or(""));
+            m3.OnResponse(final(callid3, 202, "Accepted"), 202, 11.0);
+            m3.OnDeadline();
+            auto r5 = OnSmsMessage(c, rng, inbound("0314", std::format("In-Reply-To: {}\r\n", callid3)), re, &m3, 60.0);
+            Check(m3.Done() && r5.response.starts_with("SIP/2.0 488 Not Acceptable Here\r\n"), "inbound: a report for our own MESSAGE after its wait ended it: 488");
+            auto r3 = OnSmsMessage(c, rng, inbound("0314"), re, nullptr, 4.0);
+            Check(r3.response.starts_with("SIP/2.0 200 OK") && hasSms(r3.actions, SmsAction::Type::Log) && !hasSms(r3.actions, SmsAction::Type::SendClient), "inbound: a report without In-Reply-To for no message: 200 and the log");
+        }
+        // an unusable TPDU, a body that is no RP message, another content type
+        {
+            imsd::util::Rng rng(84);
+            Reassembler re;
+            auto r = OnSmsMessage(c, rng, inbound("011507911356131313F30002FFFF"), re, nullptr, 5.0);
+            const auto* rep = findSms(r.actions, SmsAction::Type::SendClient);
+            Check(r.response.starts_with("SIP/2.0 200 OK") && rep && imsd::sip::Body(rep->text) == std::string("\x04\x15\x01\x60\x41\x03\x00\xB0\x00", 9) && !hasSms(r.actions, SmsAction::Type::Received), "inbound: an unusable TPDU is acknowledged with an RP-ERROR (cause 96, TP-FCS B0)");
+            auto rs = OnSmsMessage(c, rng, inbound("011607911356131313F3000102"), re, nullptr, 5.2);
+            const auto* reps = findSms(rs.actions, SmsAction::Type::SendClient);
+            Check(rs.response.starts_with("SIP/2.0 200 OK") && reps && imsd::sip::Body(reps->text) == std::string("\x04\x16\x01\x60\x41\x03\x00\xB0\x00", 9) && !hasSms(rs.actions, SmsAction::Type::StatusReport), "inbound: a status report that does not parse gets the same RP-ERROR");
+            auto rt = OnSmsMessage(c, rng, inbound("011707911356131313F300020100"), re, nullptr, 5.4);
+            const auto* rept = findSms(rt.actions, SmsAction::Type::SendClient);
+            Check(rt.response.starts_with("SIP/2.0 200 OK") && rept && imsd::sip::Body(rept->text) == std::string("\x04\x17\x01\x60\x41\x03\x00\xB0\x00", 9) && !hasSms(rt.actions, SmsAction::Type::Received), "inbound: a TPDU of the submit-report type gets the same RP-ERROR");
+            auto r2 = OnSmsMessage(c, rng, inbound("07"), re, nullptr, 6.0);
+            Check(r2.response.starts_with("SIP/2.0 200 OK") && !r2.rp && hasSms(r2.actions, SmsAction::Type::Log) && !hasSms(r2.actions, SmsAction::Type::SendClient), "inbound: a body that is no RP message: 200 and the log");
+            const std::string plain = "MESSAGE sip:me@ims SIP/2.0\r\nVia: SIP/2.0/TCP [2001:db8::105]:6000;branch=z9hG4bKn2\r\nFrom: <sip:x@ims>;tag=1\r\nTo: <sip:me@ims>\r\nCall-ID: t1@net\r\nCSeq: 1 MESSAGE\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nhi";
+            auto r3 = OnSmsMessage(c, rng, plain, re, nullptr, 7.0);
+            Check(r3.response.starts_with("SIP/2.0 200 OK") && !r3.rp && hasSms(r3.actions, SmsAction::Type::Log) && findSms(r3.actions, SmsAction::Type::Log)->text.contains("hi"), "inbound: a page-mode text is 200'd and logged with its body");
+        }
+        // a retransmitted MESSAGE: the same final again, nothing else, for 32 s (TimerJ)
+        {
+            RecentTransactions recent;
+            const std::string first = inbound("011107911356131313F3001E040B911346610089F60000208062917314080CC8F71D14969741F977FD07");
+            const std::string key = RecentTransactions::Key(first);
+            Check(key == "in-011107@net|1 MESSAGE|z9hG4bKn1", "recent: the key is Call-ID, CSeq and the Via line's branch");
+            Check(!recent.Repeat(key, 10.0), "recent: a new request is no retransmission");
+            recent.Remember(key, "SIP/2.0 200 OK\r\n\r\n", 10.0);
+            Check(recent.Repeat(key, 10.4) == std::optional<std::string>("SIP/2.0 200 OK\r\n\r\n") && recent.Size() == 1, "recent: the copy gets the same final");
+            Check(!recent.Repeat("other|1 MESSAGE|z9hG4bKn1", 10.5), "recent: another Call-ID is another request");
+            Check(RecentTransactions::TimerJ == 32.0 && recent.Repeat(key, 10.0 + 31.5) == std::optional<std::string>("SIP/2.0 200 OK\r\n\r\n"), "recent: TimerJ is 32 s, and a copy half a second before its end still gets the final");
+            Check(!recent.Repeat(key, 10.0 + RecentTransactions::TimerJ + 0.5) && recent.Size() == 0, "recent: forgotten after TimerJ's 32 s");
+            const std::string noBranch = "MESSAGE sip:me@ims SIP/2.0\r\nVia: SIP/2.0/UDP [2001:db8::105]:6000\r\nCall-ID: nb@net\r\nCSeq: 1 MESSAGE\r\nContent-Length: 0\r\n\r\n";
+            Check(RecentTransactions::Key(noBranch).empty(), "recent: no branch, no key");
+            recent.Remember(RecentTransactions::Key(noBranch), "x", 50.0);
+            Check(!recent.Repeat("", 50.1) && recent.Size() == 0, "recent: an empty key is never remembered");
+            const std::string branchWithParams = "MESSAGE sip:me@ims SIP/2.0\r\nVia: SIP/2.0/UDP [2001:db8::105]:6000;branch=z9hG4bKabc;_aluscr_\r\nCall-ID: c@net\r\nCSeq: 7 MESSAGE\r\nContent-Length: 0\r\n\r\n";
+            Check(RecentTransactions::Key(branchWithParams) == "c@net|7 MESSAGE|z9hG4bKabc", "recent: the branch ends at the next parameter");
         }
     }
 

@@ -300,6 +300,44 @@ export namespace imsd::sip {
         return "";
     }
 
+    // The URI of the party a header names — of the first element of the
+    // first `name:` header's value: what stands in its angle brackets, a
+    // quoted display name before them passed over, or a bare URI up to its
+    // first parameter or the next element —
+    // the Request-URI of a request to that party (the IP-SM-GW of a
+    // delivered short message, TS 24.341 5.3.2.4: its P-Asserted-Identity).
+    // nullopt when the header is absent or that element gives no URI — a
+    // URI with an ASCII control character, a space, `<`, `>` or `"` in it
+    // is none: it would stand in a request line as it is.
+    std::optional<std::string> HeaderUri(std::string_view msg, std::string_view name) {
+        auto v = Header(msg, name);
+        if (!v) return std::nullopt;
+        std::string_view uri = *v;
+        std::size_t at = 0;
+        if (uri.starts_with('"'))   // a quoted display name: its `<`, `,` and `;` are not the value's
+            for (at = 1; at < uri.size() && uri[at] != '"'; at++)
+                if (uri[at] == '\\') at++;
+        const std::size_t stop = uri.find_first_of("<,;", at);
+        if (stop != std::string_view::npos && uri[stop] == '<') {
+            const std::size_t gt = uri.find('>', stop);
+            if (gt == std::string_view::npos) return std::nullopt;
+            uri = uri.substr(stop + 1, gt - stop - 1);
+        } else {
+            uri = Trim(uri.substr(0, stop));   // a bare URI; a value that begins with a quote is none below
+        }
+        if (uri.empty() || !uri.contains(':')) return std::nullopt;
+        for (unsigned char c : uri)
+            if (c <= 0x20 || c == 0x7F || c == '<' || c == '>' || c == '"') return std::nullopt;
+        return std::string(uri);
+    }
+
+    // The body of a message: what follows the header terminator, empty
+    // without one.
+    std::string_view Body(std::string_view msg) {
+        std::size_t at = msg.find("\r\n\r\n");
+        return at == std::string_view::npos ? std::string_view{} : msg.substr(at + 4);
+    }
+
     // SIP-over-TCP stream framing, transport-free: feed received bytes into
     // Append(), pull complete messages (headers + Content-Length body) out
     // of TryExtract(). Leading CRLFs (RFC 5626 keepalive pongs) are

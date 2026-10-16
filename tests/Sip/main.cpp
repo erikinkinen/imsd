@@ -299,6 +299,41 @@ int main() {
         Check(RegInfoContactState("<contact state=\"terminated\" event=\"expired\"><uri>sip:" + me + "@h</uri>", me).state == S::Terminated, "an unterminated element still parses");
     }
 
+    // ---- HeaderUri / Body: the party a header names, a message's body
+    {
+        const std::string m =
+            "MESSAGE sip:me@ims SIP/2.0\r\n"
+            "P-Asserted-Identity: \"IP-SM-GW\" <sip:ipsmgw@ims.mnc001.mcc001.3gppnetwork.org>\r\n"
+            "P-Asserted-Identity: <tel:+31653131313>\r\n"
+            "From: sip:bare@ims;tag=x\r\n"
+            "To: <>\r\n"
+            "Call-ID: c1\r\n"
+            "Content-Length: 3\r\n"
+            "\r\n"
+            "abc";
+        Check(imsd::sip::HeaderUri(m, "P-Asserted-Identity") == "sip:ipsmgw@ims.mnc001.mcc001.3gppnetwork.org", "HeaderUri: the first header's bracketed URI, display name dropped");
+        Check(imsd::sip::HeaderUri(m, "From") == "sip:bare@ims", "HeaderUri: a bare value up to its parameters");
+        Check(!imsd::sip::HeaderUri(m, "To"), "HeaderUri: empty brackets hold no URI");
+        Check(!imsd::sip::HeaderUri(m, "Contact"), "HeaderUri: an absent header");
+        const std::string crafted = "MESSAGE sip:u@h SIP/2.0\r\nP-Asserted-Identity: <sip:a\rRoute:x@h>\r\nFrom: <sip:b c@h>\r\nReply-To: sip:e\rRoute:x@h\r\nReferred-By: sip:g h@h\r\nTo: <sip:ok@h>\r\n\r\n";
+        Check(!imsd::sip::HeaderUri(crafted, "P-Asserted-Identity") && !imsd::sip::HeaderUri(crafted, "From") && !imsd::sip::HeaderUri(crafted, "Reply-To") && !imsd::sip::HeaderUri(crafted, "Referred-By") && imsd::sip::HeaderUri(crafted, "To") == "sip:ok@h", "HeaderUri: a URI with a bare CR or a space in it is none, in brackets or bare");
+        bool none = true;
+        for (int b = 0; b <= 0x7F; b++) {
+            if (b > 0x20 && b != 0x7F) continue;
+            if (imsd::sip::HeaderUri(std::string("MESSAGE sip:u@h SIP/2.0\r\nFrom: <sip:a") + static_cast<char>(b) + "c@h>\r\n\r\n", "From")) none = false;
+        }
+        Check(none, "HeaderUri: a URI with a byte up to 0x20 or a DEL in it is none");
+        // the value's first element: a list in one row, a quoted display name, a value that holds no URI
+        auto one = [](std::string_view pai) { return imsd::sip::HeaderUri(std::format("MESSAGE sip:u@h SIP/2.0\r\nP-Asserted-Identity: {}\r\n\r\n", pai), "P-Asserted-Identity"); };
+        Check(one("sip:ipsmgw.home2.net,tel:+31653085001") == "sip:ipsmgw.home2.net" && one("sip:ipsmgw.home2.net, tel:+31653085001") == "sip:ipsmgw.home2.net" && one("sip:ipsmgw.home2.net\t ,tel:+31653085001") == "sip:ipsmgw.home2.net" && one("sip:ipsmgw.home2.net,<tel:+31653085001>") == "sip:ipsmgw.home2.net" && one("<sip:ipsmgw.home2.net>,<tel:+31653085001>") == "sip:ipsmgw.home2.net" && one("sip:ipsmgw.home2.net;x=1,tel:+31653085001") == "sip:ipsmgw.home2.net", "HeaderUri: of a list in one row, the first element's URI");
+        Check(one("\"Doe, John\" <sip:j@h>") == "sip:j@h" && one("\"a<b\" <sip:gw@h>") == "sip:gw@h" && one("\"a\\\"<b\" <sip:gw@h>") == "sip:gw@h" && one("\"a\\\\\" <sip:gw@h>") == "sip:gw@h" && one("\"\"<sip:gw@h>") == "sip:gw@h" && one("\"<sip:x@y>\" <sip:gw@h>;tag=1") == "sip:gw@h", "HeaderUri: a quoted display name is passed over — a `<`, a `,`, an escaped quote or an escaped backslash in it too, and an empty one");
+        Check(!one("\"open<sip:x@h>") && !one("\"x\"sip:a@h") && !one("\"x\\"), "HeaderUri: a quote that does not close, or a display name with no bracketed URI after it, gives none");
+        Check(one("sip:gw@h;tag=1;x=\"<a:b>\"") == "sip:gw@h", "HeaderUri: a bare URI ends at its first parameter, also when a later one holds a `<`");
+        Check(!one("<sip:a@h,<tel:+1>") && !one("sip:a>b@h") && !one("<sip:a\"b@h>"), "HeaderUri: a URI with `<`, `>` or `\"` in it is none");
+        Check(imsd::sip::Body(m) == "abc", "Body: what follows the header terminator");
+        Check(imsd::sip::Body("OPTIONS sip:x SIP/2.0\r\nCSeq: 1 OPTIONS\r\n").empty(), "Body: none without a terminator");
+    }
+
     if (Failures == 0) std::println("Sip: all tests passed");
     return Failures != 0;   // not the count: `crafter-build test` takes an exit status of 77 for a skipped suite, and this suite has more checks than that
 }

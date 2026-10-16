@@ -19,7 +19,14 @@
 // fresh backoffs, the throttle schedule, Retry-After, which waits a Dial
 // may cut short, when the old registration counts as gone, the holds a
 // restart takes over (Holds/Restore), and a binding the network terminated
-// (OnBindingTerminated). Then SMS over IP: SmsOutbound through a
+// (OnBindingTerminated). Then SMS over IP: the status-report book
+// (StatusReportBook with SameRecipient — a word for the whole message: a two-segment
+// message delivered with its last segment, a permanent failure the last
+// word, pending kept, another recipient no match, a reused TP-MR, a
+// message forgotten whole by its id), the order of one message's words
+// (SmsWordOrder: the submission's first, a report's after sent) and the
+// ids (RunToken, SentSmsId, ReceivedSmsId);
+// SmsOutbound through a
 // submission (the MESSAGE with the RP-DATA, its 202, the RP-ACK -> sent; a
 // refused final, an RP-ERROR with its cause, the final's wait and the
 // report's running out, a failed send, two segments with consecutive
@@ -31,9 +38,10 @@
 // In-Reply-To, a concatenated pair whole once, a status report, a submit
 // report routed to the message in flight, 488 for one that is not ours, an
 // unusable TPDU acknowledged with an RP-ERROR, a body that is no RP
-// message, a page-mode text 200'd and logged), and RecentTransactions (a
-// retransmitted request gets its final again, for 32 s; no branch, no
-// match). Pure reducers, no I/O.
+// message, a page-mode text 200'd and logged, a short message while SMS
+// over IP is off refused with 480), and RecentTransactions (a retransmitted
+// request gets its final again, for 32 s; no branch, no match). Pure
+// reducers, no I/O.
 import std;
 import Imsd;
 
@@ -1251,6 +1259,7 @@ int main() {
         const auto kpnSc = *imsd::util::FromHex("07911356131313f3");
         Context c = MakeCtx();
         c.aor = "sip:+31611111111@ims.mnc001.mcc001.3gppnetwork.org";
+        c.smsOverIp = true;
         const SmsOutbound::Params p{"+31612345678", "Hello", "sip:+31653131313@ims.mnc001.mcc001.3gppnetwork.org;user=phone", kpnSc, 10, 20, 0x2A, 0xA9, false};
 
         // a one-segment message: MESSAGE, 202, RP-ACK -> sent
@@ -1374,6 +1383,80 @@ int main() {
             Check(st && st->state == "failed" && st->reason.contains("no service centre"), "outbound: no service centre fails at once");
         }
 
+        // the status-report book: a word for the whole message, by TP-MR and recipient
+        {
+            using Word = StatusReportBook::Word;
+            StatusReportBook book;
+            const std::vector<std::uint8_t> two{10, 11}, one{12}, eleven{11};
+            book.Sent("ims-sms-1", "+31612345678", two);
+            book.Sent("ims-sms-2", "0612345679", one);
+            Check(book.Report(10, "+31612345678", 0x00).word == Word::SegmentDelivered && book.Report(11, "+31612345678", 0x00).word == Word::Delivered && book.Size() == 1, "book: a two-segment message is delivered with its last segment");
+            Check(book.Report(10, "+31612345678", 0x00).word == Word::NoMessage, "book: a delivered TP-MR is forgotten");
+            Check(book.Report(12, "+31612345670", 0x00).word == Word::NoMessage && book.Size() == 1, "book: another recipient is no match");
+            Check(book.Report(12, "+31612345679", 0x30).word == Word::Pending && book.Size() == 1, "book: a temporary status is pending, the entry kept");
+            Check(book.Report(12, "+31612345679", 0x00).word == Word::Delivered && book.Size() == 0, "book: then delivered");
+            book.Sent("ims-sms-3", "+31612345678", two);
+            const auto f = book.Report(11, "+31612345678", 0x41);
+            Check(f.word == Word::Failed && f.id == "ims-sms-3" && book.Size() == 0 && book.Report(10, "+31612345678", 0x00).word == Word::NoMessage, "book: a permanent failure is the message's last word; a later segment finds nothing");
+            book.Sent("ims-sms-4", "+31612345678", two);
+            book.Sent("ims-sms-5", "+31612345678", eleven);
+            Check(book.Report(10, "+31612345678", 0x00).word == Word::NoMessage && book.Report(11, "+31612345678", 0x00).id == "ims-sms-5" && book.Size() == 0, "book: a TP-MR reused before its word forgets the older message whole");
+            book.Sent("ims-sms-8", "+31612345678", one);
+            Check(book.Report(12, "+31612345678", 0x62).word == Word::Failed && book.Size() == 0, "book: a temporary error after which the SC has stopped trying is a failure");
+            book.Sent("ims-sms-9", "+31612345678", one);
+            Check(book.Report(12, "+31612345678", 0x80).word == Word::Failed && book.Size() == 0, "book: a status with bit 7 set is reserved, so a failure — not the delivered its low bits spell");
+            book.Sent("ims-sms-10", "+31612345678", one);
+            Check(book.Report(12, "+31612345678", 0x26).word == Word::Failed && book.Size() == 0, "book: a reserved value among the still-trying ones is a failure, not pending");
+            book.Sent("ims-sms-11", "+31612345678", one);
+            Check(book.Report(12, "+31612345678", 0x03).word == Word::Failed && book.Size() == 0, "book: a reserved value among the completed ones is a failure, not delivered");
+            book.Sent("ims-sms-12", "+31612345678", one);
+            Check(book.Report(12, "+31612345678", 0x10).word == Word::Delivered && book.Size() == 0, "book: an SC's own completed value is delivered");
+        }
+        // the book forgets a message whole when its submission failed
+        {
+            using Word = StatusReportBook::Word;
+            StatusReportBook book;
+            const std::vector<std::uint8_t> two{10, 11}, one{12};
+            book.Sent("ims-sms-6", "+31612345678", two);
+            book.Sent("ims-sms-7", "+31612345678", one);
+            book.ForgetMessage("ims-sms-6");
+            Check(book.Size() == 1 && book.Report(10, "+31612345678", 0x30).word == Word::NoMessage && book.Report(11, "+31612345678", 0x00).word == Word::NoMessage, "book: a forgotten message's reports match nothing");
+            book.ForgetMessage("ims-sms-99");
+            Check(book.Size() == 1, "book: forgetting an unknown id changes nothing");
+            Check(book.Report(12, "+31612345678", 0x00).word == Word::Delivered, "book: the other message is still on record");
+        }
+        // the order of one message's words: the submission's first, a report's after `sent`
+        {
+            SmsWordOrder order;
+            auto now = order.Report("ims-sms-1", SmsStateDelivered, "received by the SME", false);
+            Check(now.size() == 1 && now[0].id == "ims-sms-1" && now[0].state == "delivered" && !order.Holding(), "order: a report on a message whose submission ended is posted at once");
+            Check(order.Report("ims-sms-2", SmsStateDeliveryPending, "congestion", true).empty() && order.Holding(), "order: a report on the message in flight is held");
+            auto e = order.Submission("ims-sms-2", SmsStateSent, "2 segment(s) accepted by the SC");
+            Check(e.post.size() == 2 && e.post[0].state == "sent" && e.post[1].state == "delivery-pending" && e.post[1].reason == "congestion" && !e.forget && !order.Holding(), "order: sent, then the held word");
+            e = order.Submission("ims-sms-3", SmsStateSent, "1 segment(s) accepted by the SC");
+            Check(e.post.size() == 1 && e.post[0].state == "sent" && !e.forget, "order: sent with nothing held");
+            order.Report("ims-sms-4", SmsStateDeliveryPending, "congestion", true);
+            order.Report("ims-sms-4", SmsStateDelivered, "received by the SME", true);
+            e = order.Submission("ims-sms-4", SmsStateFailed, "no submit report for segment 2/2 within 40 s of the final");
+            Check(e.post.size() == 2 && e.post[0].state == "sent" && e.post[0].reason.starts_with("every segment reported delivered by the SC; no submit report") && e.post[1].state == "delivered" && e.post[1].reason == "received by the SME" && !e.forget, "order: a failed after every segment was reported delivered is sent and delivered (the latest held word counts)");
+            order.Report("ims-sms-5", SmsStateDeliveryPending, "congestion", true);
+            e = order.Submission("ims-sms-5", SmsStateFailed, "segment 2/2 refused by the SC: RP cause 38");
+            Check(e.post.size() == 1 && e.post[0].state == "failed" && e.post[0].reason.starts_with("segment 2/2 refused") && e.forget && !order.Holding(), "order: a failed drops the held word and forgets the message's TP-MRs");
+            e = order.Submission("ims-sms-6", SmsStateFailed, "no service centre");
+            Check(e.post.size() == 1 && e.post[0].state == "failed" && e.forget, "order: a failed with nothing held is posted and forgets");
+            order.Report("ims-sms-7", SmsStateDelivered, "received by the SME", true);
+            e = order.Submission("ims-sms-8", SmsStateSent, "1 segment(s) accepted by the SC");
+            Check(e.post.size() == 1 && order.Holding(), "order: another message's submission leaves the held word alone");
+        }
+        // a status report's recipient against the number a message went to
+        Check(SameRecipient("+31612345678", "+31612345678") && SameRecipient("0612345678", "+31612345678") && SameRecipient("+31 6 1234 5678", "31612345678") && SameRecipient("0031612345678", "+31612345678") && SameRecipient("6125551234", "+16125551234"), "SameRecipient: equal digits, or a number dialled with a trunk 0, with 00 or without its country code against its international form");
+        Check(!SameRecipient("+31612345678", "+31687654321") && !SameRecipient("+31612345678", "+49612345678") && !SameRecipient("112", "+31612345112") && !SameRecipient("1266", "+31612341266") && !SameRecipient("", "+31612345678"), "SameRecipient: another number, +31 against +49, a short code as a suffix, an empty one");
+        // the ids of the Messaging interface: the run's token first after the prefix, so two runs with different tokens give different ids whatever the clock reads
+        {
+            Check(RunToken(0x7f3a9c21u) == "7f3a9c21" && RunToken(0) == "00000000" && RunToken(0xffffffffu) == "ffffffff", "RunToken: eight hex digits, zero-padded");
+            Check(SentSmsId("7f3a9c21", 1793474321, 3) == "ims-sms-7f3a9c21-1793474321-3" && ReceivedSmsId("7f3a9c21", 1793474321, 1) == "ims-sms-in-7f3a9c21-1793474321-1", "the sent and the received shape");
+            Check(ReceivedSmsId("7f3a9c21", 42, 1) != ReceivedSmsId("0b1d2e3f", 42, 1) && SentSmsId("7f3a9c21", 42, 1) != SentSmsId("0b1d2e3f", 42, 1), "two runs with different tokens: their ids differ at the same second and counter");
+        }
         // inbound MESSAGEs, as the IP-SM-GW sends them
         auto inbound = [](std::string_view bodyHex, std::string_view extraHeaders = "") {
             auto b = *imsd::util::FromHex(bodyHex);
@@ -1593,6 +1676,23 @@ int main() {
             Check(!recent.Repeat("", 50.1) && recent.Size() == 0, "recent: an empty key is never remembered");
             const std::string branchWithParams = "MESSAGE sip:me@ims SIP/2.0\r\nVia: SIP/2.0/UDP [2001:db8::105]:6000;branch=z9hG4bKabc;_aluscr_\r\nCall-ID: c@net\r\nCSeq: 7 MESSAGE\r\nContent-Length: 0\r\n\r\n";
             Check(RecentTransactions::Key(branchWithParams) == "c@net|7 MESSAGE|z9hG4bKabc", "recent: the branch ends at the next parameter");
+        }
+        // SMS over IP off: a short message the network sends anyway is refused, a page-mode text still 200'd
+        {
+            imsd::util::Rng rng(85);
+            Reassembler re;
+            Context off = MakeCtx();
+            off.aor = c.aor;
+            const std::string_view offeredHex = "011107911356131313F3001E040B911346610089F60000208062917314080CC8F71D14969741F977FD07";
+            const std::string offered = inbound(offeredHex);
+            auto r = OnSmsMessage(off, rng, offered, re, nullptr, 8.0);
+            Check(r.response.starts_with("SIP/2.0 480 Temporarily Unavailable\r\n") && r.response.contains("Call-ID: in-011107@net\r\n"), "off: a short message is refused with 480");
+            Check(!hasSms(r.actions, SmsAction::Type::Received) && !hasSms(r.actions, SmsAction::Type::SendClient) && r.reportCallId.empty() && !r.rp && re.Pending() == 0, "off: nothing to the bus, no delivery report, nothing parsed");
+            const auto* log = findSms(r.actions, SmsAction::Type::Log);
+            Check(log && log->text.ends_with("while SMS_OVER_IMS is off: 480") && !log->text.contains("How are you") && !log->text.contains(std::string_view(offered).substr(offered.find("\r\n\r\n") + 4)) && !log->text.contains(imsd::util::ToHex(*imsd::util::FromHex(offeredHex))), "off: logged with a line that ends at the 480, without the text, the body or its hex");
+            const std::string plain = "MESSAGE sip:me@ims SIP/2.0\r\nVia: SIP/2.0/TCP [2001:db8::105]:6000;branch=z9hG4bKn3\r\nFrom: <sip:x@ims>;tag=1\r\nTo: <sip:me@ims>\r\nCall-ID: t2@net\r\nCSeq: 1 MESSAGE\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nhi";
+            auto r2 = OnSmsMessage(off, rng, plain, re, nullptr, 9.0);
+            Check(r2.response.starts_with("SIP/2.0 200 OK") && hasSms(r2.actions, SmsAction::Type::Log), "off: a page-mode text is still 200'd and logged");
         }
     }
 

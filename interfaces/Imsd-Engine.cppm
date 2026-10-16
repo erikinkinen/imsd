@@ -36,7 +36,10 @@ MESSAGE outside a call's dialog leads to (the final for it, the message or
 status report it delivered, the delivery report to send), with
 RecentTransactions (a retransmitted request within 32 s gets its final
 again and is not handled again; one whose first Via line has no
-`branch=`, or an empty one, is never taken for a copy). Pure std C++.
+`branch=`, or an empty one, is never taken for a copy), and StatusReportBook with SameRecipient (a status
+report's match to the message that asked for one, TP-MR and recipient, and
+its word for the whole message), SmsWordOrder (the order of a message's
+words) and the ids (RunToken, SentSmsId, ReceivedSmsId). Pure std C++.
 */
 
 export module Imsd:Engine;
@@ -949,7 +952,7 @@ export namespace imsd::engine {
             SendClient,    // send `text` on the client flow (a MESSAGE of ours)
             SendResponse,  // answer the inbound MESSAGE being handled with `text`
             Received,      // hand `received` to the bus
-            StatusReport,  // `report`: the SC's word on a message we sent (matched by TP-MR by the shell)
+            StatusReport,  // `report`: the SC's word on a message we sent (the shell hands it to StatusReportBook)
             State,         // emit StateChanged(id, `state`, `reason`) for a message of ours
             Log,
         };
@@ -960,6 +963,84 @@ export namespace imsd::engine {
         imsd::sms::StatusReport report;
     };
 
+    // Whether a status report's TP-Recipient-Address names the number a
+    // message was sent to. A status report may give a number dialled
+    // nationally in its international form (0612… as 31612…), so
+    // the digits are compared after a trunk 0: equal, or the shorter — at
+    // least seven digits, a short code must be equal — the longer's suffix.
+    // With the TP-MR that is match enough; separators and a '+' are ignored.
+    bool SameRecipient(std::string_view dialled, std::string_view reported) {
+        auto digits = [](std::string_view v) {
+            std::string d;
+            for (char c : v) if (std::isdigit(static_cast<unsigned char>(c))) d.push_back(c);
+            if (d.starts_with('0')) d.erase(0, 1);
+            return d;
+        };
+        const std::string a = digits(dialled), b = digits(reported);
+        if (a.empty() || b.empty()) return false;
+        if (a == b) return true;
+        const std::string& shorter = a.size() < b.size() ? a : b;
+        const std::string& longer = a.size() < b.size() ? b : a;
+        return shorter.size() >= 7 && longer.ends_with(shorter);
+    }
+
+    // The messages that asked for a status report, by the TP-MR of each
+    // segment (TS 23.040 9.2.3.6: a report names one SMS-SUBMIT). A message
+    // gets a word for the whole, by TP-ST as StatusAsRead gives it (a
+    // reserved value is a failure): Failed at the first report in which the
+    // service centre has stopped trying (0x40 and up; the message is
+    // forgotten), Delivered when the last of its segments is (below 0x20),
+    // Pending while the service centre is still trying one (0x20–0x3F); a
+    // segment delivered with others outstanding is SegmentDelivered, for
+    // the log. A report that names no
+    // message — an unknown TP-MR, or another recipient (SameRecipient) — is
+    // NoMessage. A TP-MR reused before its word came (256 segments later)
+    // forgets the older message whole.
+    class StatusReportBook {
+    public:
+        enum class Word { NoMessage, SegmentDelivered, Delivered, Pending, Failed };
+        struct Outcome { Word word = Word::NoMessage; std::string id; std::size_t outstanding = 0; };
+
+        void Sent(std::string_view id, std::string_view destination, std::span<const std::uint8_t> tpMrs) {
+            if (tpMrs.empty()) return;
+            for (std::uint8_t mr : tpMrs) Forget(mr);
+            auto m = std::make_shared<Message>();
+            m->id = id; m->destination = destination;
+            for (std::uint8_t mr : tpMrs) { m->outstanding.insert(mr); byMr_[mr] = m; }
+        }
+        Outcome Report(std::uint8_t mr, std::string_view recipient, std::uint8_t status) {
+            auto it = byMr_.find(mr);
+            if (it == byMr_.end() || !SameRecipient(it->second->destination, recipient)) return {};
+            auto m = it->second;
+            const std::uint8_t st = imsd::sms::StatusAsRead(status);
+            if (st >= 0x20 && st < 0x40) return {Word::Pending, m->id, m->outstanding.size()};
+            if (st >= 0x40) { Forget(mr); return {Word::Failed, m->id, 0}; }
+            m->outstanding.erase(mr);
+            byMr_.erase(it);
+            return {m->outstanding.empty() ? Word::Delivered : Word::SegmentDelivered, m->id, m->outstanding.size()};
+        }
+        std::size_t Size() const { return byMr_.size(); }
+
+        // the message `id`, every TP-MR of it: its submission failed, so a
+        // report on a part that went says nothing about the message
+        void ForgetMessage(std::string_view id) {
+            for (const auto& [mr, m] : byMr_)
+                if (m->id == id) { Forget(mr); return; }
+        }
+
+    private:
+        struct Message { std::string id, destination; std::set<std::uint8_t> outstanding; };
+        // the message holding this TP-MR, every TP-MR of it
+        void Forget(std::uint8_t mr) {
+            auto it = byMr_.find(mr);
+            if (it == byMr_.end()) return;
+            auto m = it->second;
+            for (std::uint8_t x : m->outstanding) byMr_.erase(x);
+            m->outstanding.clear();
+        }
+        std::map<std::uint8_t, std::shared_ptr<Message>> byMr_;
+    };
+
     // The waits (TS 24.011 10: TR1M; TS 24.341 5.3.1.1 NOTE 1 has it
     // exceed SIP timer F): a MESSAGE's final within 32 s
     // of the MESSAGE or of its latest provisional, which starts the wait
@@ -968,9 +1049,64 @@ export namespace imsd::engine {
     inline constexpr double SmsSendTimeout = 32.0;
     inline constexpr double SmsReportTimeout = 40.0;
     // What the bus hears: `sent` once every segment's submit report is
-    // in, `failed` with the reason otherwise.
+    // in, `failed` with the reason; a status report's word
+    // after `sent` (StatusReportBook, SmsWordOrder, which also has the one
+    // failure posted as `sent`).
     inline constexpr std::string_view SmsStateSent = "sent";
     inline constexpr std::string_view SmsStateFailed = "failed";
+    inline constexpr std::string_view SmsStateDelivered = "delivered";
+    inline constexpr std::string_view SmsStateDeliveryPending = "delivery-pending";
+    inline constexpr std::string_view SmsStateDeliveryFailed = "delivery-failed";
+
+    // The order of one message's words (§8.4): the submission's first —
+    // `sent`, or `failed`, after which nothing follows — and a status
+    // report's only after `sent`. The SC can deliver and report segment 1
+    // while segment 2 is still on its way, so a report's word on the message
+    // in flight is held until the submission ends (the latest word, one per
+    // message). A submission that fails after the SC reported every segment
+    // delivered — its last submit report lost or late — ends as `sent` and
+    // then `delivered`, not `failed`; one that fails otherwise drops the held
+    // word and has the message's TP-MRs forgotten (`forget`), so a later
+    // report on a part that went matches nothing. One message is in flight
+    // at a time (the shell's queue), so one held word suffices.
+    class SmsWordOrder {
+    public:
+        struct Word { std::string id, state, reason; };
+        struct Ended { std::vector<Word> post; bool forget = false; };
+
+        // a report's word on `id`: posted now, or held while `id`'s submission is in flight
+        std::vector<Word> Report(std::string_view id, std::string_view state, std::string_view reason, bool inFlight) {
+            Word w{std::string(id), std::string(state), std::string(reason)};
+            if (!inFlight) return {std::move(w)};
+            held_ = std::move(w);
+            return {};
+        }
+
+        // the submission's word on `id`: the words to post, in order, and whether its TP-MRs are to be forgotten
+        Ended Submission(std::string_view id, std::string_view state, std::string_view reason) {
+            Ended e;
+            std::optional<Word> held;
+            if (held_ && held_->id == id) held = std::exchange(held_, std::nullopt);
+            if (state == SmsStateFailed) {
+                if (held && held->state == SmsStateDelivered) {
+                    e.post.push_back({std::string(id), std::string(SmsStateSent), std::format("every segment reported delivered by the SC; {}", reason)});
+                    e.post.push_back(std::move(*held));
+                    return e;
+                }
+                e.forget = true;
+                e.post.push_back({std::string(id), std::string(state), std::string(reason)});
+                return e;
+            }
+            e.post.push_back({std::string(id), std::string(state), std::string(reason)});
+            if (held) e.post.push_back(std::move(*held));
+            return e;
+        }
+
+        bool Holding() const { return held_.has_value(); }
+
+    private:
+        std::optional<Word> held_;
+    };
 
     // One short message of ours on its way to the service centre, segment
     // by segment: the MESSAGE with the segment's RP-DATA, its final, the
@@ -999,6 +1135,8 @@ export namespace imsd::engine {
             : ctx_(ctx), rng_(rng), id_(std::move(id)), p_(std::move(p)) {}
 
         const std::string& Id() const { return id_; }
+        // the segment in flight's MESSAGE (empty before the first went out)
+        const std::string& CallId() const { return callid_; }
         Phase State() const { return phase_; }
         bool Done() const { return phase_ == Phase::Done; }
         // the engine's clock reading at which OnDeadline is due (0: none)
@@ -1155,6 +1293,17 @@ export namespace imsd::engine {
         double deadline_ = 0;
     };
 
+    // The ids of the Messaging interface (§8.4): the run's token — eight hex
+    // digits drawn once at the daemon's start — then a second, then a
+    // counter. The token is what tells one run's ids from another's: the
+    // wall clock reads 1970 until the first time sync, so a second alone
+    // repeats across runs.
+    std::string RunToken(std::uint32_t bits) { return std::format("{:08x}", bits); }
+
+    std::string SentSmsId(std::string_view run, std::int64_t start, std::uint64_t n) { return std::format("ims-sms-{}-{}-{}", run, start, n); }
+
+    std::string ReceivedSmsId(std::string_view run, std::int64_t at, std::uint64_t n) { return std::format("ims-sms-in-{}-{}-{}", run, at, n); }
+
     // ---- retransmitted requests (RFC 3261 17.2.2) ------------------------
 
     // A request whose Via branch (the value of the first `branch=` of its
@@ -1234,7 +1383,12 @@ export namespace imsd::engine {
     // message in flight does not own is answered 488 when its In-Reply-To is
     // not empty, else 200 and logged. A MESSAGE whose Content-Type
     // does not contain the SMS one, or whose body is no RP message, is
-    // answered 200 and logged (the journal keeps what the 200 acknowledged).
+    // answered 200 and logged (the journal keeps what the 200 acknowledged). While SMS over IP is off (`ctx.smsOverIp`)
+    // every MESSAGE whose Content-Type contains the SMS one is refused
+    // with 480 Temporarily Unavailable instead, its body not parsed: a 200
+    // and an RP-ACK would count a short message delivered to nobody, a failure lets the IP-SM-GW try the
+    // modem's path (TS 24.341 5.3.3.4.2 NOTE 2) where the network gives the
+    // modem one.
     SmsInbound OnSmsMessage(const imsd::msg::Context& ctx, imsd::util::Rng& rng, std::string_view message, imsd::sms::Reassembler& reassembler, SmsOutbound* outbound, double now) {
         using imsd::sms::RpType;
         SmsInbound r;
@@ -1250,6 +1404,11 @@ export namespace imsd::engine {
         const std::string from = imsd::sip::CallerId(message);
         if (!ctype.contains(imsd::msg::SmsContentType)) {
             r.actions.push_back(SmsAction{SmsAction::Type::Log, std::format("MESSAGE from {} ({}, {} bytes):\n{}", from, ctype.empty() ? "no content type" : ctype, body.size(), body)});
+            return r;
+        }
+        if (!ctx.smsOverIp) {
+            r.response = imsd::msg::BuildResponse(ctx, message, 480, "Temporarily Unavailable", toTag);
+            r.actions.push_back(SmsAction{SmsAction::Type::Log, std::format("short message over IP from {} ({} bytes) while SMS_OVER_IMS is off: 480", from, body.size())});
             return r;
         }
         std::span<const std::uint8_t> bytes(reinterpret_cast<const std::uint8_t*>(body.data()), body.size());   // lint-disable-line no-char-pointer

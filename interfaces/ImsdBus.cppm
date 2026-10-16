@@ -4,16 +4,20 @@
 // lint-disable-file fixed-width-types no-char-pointer
 /*
 ImsdBus — what the two system-bus daemons (imsd, imsd-ofonod) share on the
-bus side: the polkit gate in front of call control.
+bus side: the polkit gate in front of call control and messaging.
 
 The bus policies let any local account reach both names, so the session
 account can dial whatever it is called; whether a caller may place, answer
-or end a call is polkit's net.catcrafts.IMS1.Voice
-(packaging/net.catcrafts.IMS1.policy), shaped like ModemManager's Voice
-action: the active local session and root, not an ssh login, an inactive
-session or a system service account. Reads (status, the call list) stay
-open, as ModemManager's are to every local account; the call signals reach
-them all anyway.
+or end a call is polkit's net.catcrafts.IMS1.Voice, and whether it may send
+a short message or subscribe to the message signals
+net.catcrafts.IMS1.Messaging
+(packaging/net.catcrafts.IMS1.policy), both shaped like ModemManager's
+Voice action: the active local session and root, not an ssh login, an
+inactive session or a system service account. Reads (status, the call
+list) stay open, as ModemManager's are to every local account, and the
+call signals reach them all; the message signals go to the
+connections Subscribe admitted through the same gate, a submission's
+outcome also to the connection that called Send.
 
 GLib, so not part of the GLib-free imsd-core.
 */
@@ -25,8 +29,6 @@ import std;
 
 namespace imsd::bus {
 
-constexpr const char* VoiceAction = "net.catcrafts.IMS1.Voice";
-
 // CheckAuthorization's AllowUserInteraction, as ModemManager passes it: a
 // rule an administrator sets to auth_self prompts through the session's
 // polkit agent.
@@ -37,6 +39,7 @@ struct Pending {
     GDBusInterfaceMethodCallFunc body;
     const char* deniedError;
     void (*log)(std::string_view);
+    const char* action;
 };
 
 void OnCheck(GObject* src, GAsyncResult* res, gpointer data) {
@@ -60,7 +63,7 @@ void OnCheck(GObject* src, GAsyncResult* res, gpointer data) {
         return;
     }
     std::string why = err ? std::format("{}: polkit did not answer: {}", g_dbus_method_invocation_get_sender(inv), err->message)
-                          : std::format("{} is not authorized for {}", g_dbus_method_invocation_get_sender(inv), VoiceAction);
+                          : std::format("{} is not authorized for {}", g_dbus_method_invocation_get_sender(inv), p->action);
     p->log(std::format("{} refused: {}", g_dbus_method_invocation_get_method_name(inv), why));
     g_dbus_method_invocation_return_dbus_error(inv, p->deniedError, why.c_str());
     if (err) g_error_free(err);
@@ -70,14 +73,20 @@ void OnCheck(GObject* src, GAsyncResult* res, gpointer data) {
 
 export namespace imsd::bus {
 
+// The polkit actions: call control, and messaging — sending a short
+// message over IP and subscribing to the message signals.
+inline constexpr char VoiceAction[] = "net.catcrafts.IMS1.Voice";
+inline constexpr char MessagingAction[] = "net.catcrafts.IMS1.Messaging";
+
 // Off for a --session run: the session bus has no polkit, and its callers
 // are the owner's own processes.
 inline bool AuthorizeCalls = true;
 
-// Run `body` for the call `inv` once polkit allows its sender
-// net.catcrafts.IMS1.Voice; otherwise answer `deniedError` and log why. The
-// check is asynchronous — nothing else on the main loop waits for it.
-void Authorize(GDBusMethodInvocation* inv, GDBusInterfaceMethodCallFunc body, const char* deniedError, void (*log)(std::string_view)) {
+// Run `body` for the call `inv` once polkit allows its sender `action`
+// (net.catcrafts.IMS1.Voice unless told otherwise); otherwise answer
+// `deniedError` and log why. The check is asynchronous — nothing else on
+// the main loop waits for it.
+void Authorize(GDBusMethodInvocation* inv, GDBusInterfaceMethodCallFunc body, const char* deniedError, void (*log)(std::string_view), const char* action = VoiceAction) {
     GVariantBuilder subject;
     g_variant_builder_init(&subject, G_VARIANT_TYPE("a{sv}"));
     g_variant_builder_add(&subject, "{sv}", "name", g_variant_new_string(g_dbus_method_invocation_get_sender(inv)));
@@ -86,21 +95,22 @@ void Authorize(GDBusMethodInvocation* inv, GDBusInterfaceMethodCallFunc body, co
     g_dbus_connection_call(g_dbus_method_invocation_get_connection(inv), "org.freedesktop.PolicyKit1",
                            "/org/freedesktop/PolicyKit1/Authority", "org.freedesktop.PolicyKit1.Authority",
                            "CheckAuthorization",
-                           g_variant_new("((sa{sv})sa{ss}us)", "system-bus-name", &subject, VoiceAction, &details, AllowUserInteraction, ""),
+                           g_variant_new("((sa{sv})sa{ss}us)", "system-bus-name", &subject, action, &details, AllowUserInteraction, ""),
                            G_VARIANT_TYPE("((bba{ss}))"), G_DBUS_CALL_FLAGS_NONE, G_MAXINT, nullptr, OnCheck,
-                           new Pending{ inv, body, deniedError, log });
+                           new Pending{ inv, body, deniedError, log, action });
 }
 
 // A vtable method handler for `Body` that lets `IsRead` methods through and
 // puts every other method — call control, and anything added later — behind
-// Authorize.
-template <GDBusInterfaceMethodCallFunc Body, bool (*IsRead)(std::string_view), const char* DeniedError, void (*Log)(std::string_view)>
+// Authorize for `Action` (the Voice action unless the interface names its
+// own, as the Messaging interface does).
+template <GDBusInterfaceMethodCallFunc Body, bool (*IsRead)(std::string_view), const char* DeniedError, void (*Log)(std::string_view), const char* Action = VoiceAction>
 void Gated(GDBusConnection* conn, const gchar* sender, const gchar* path, const gchar* iface, const gchar* method, GVariant* params, GDBusMethodInvocation* inv, gpointer user) {
     if (!AuthorizeCalls || IsRead(method)) {
         Body(conn, sender, path, iface, method, params, inv, user);
         return;
     }
-    Authorize(inv, Body, DeniedError, Log);
+    Authorize(inv, Body, DeniedError, Log, Action);
 }
 
 }  // namespace imsd::bus

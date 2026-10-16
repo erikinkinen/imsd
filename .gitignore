@@ -9,3 +9,6 @@ imsd-*.tar.gz
 *.rtp
 *.stats
 imsreg.state
+
+# SMS over IP's state: the next TP-MR (and its .tmp)
+sms-tpmr*

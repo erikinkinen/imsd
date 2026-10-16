@@ -522,8 +522,8 @@ export namespace imsd::msg {
         return std::format("{}\r\n", detail::Join(l));
     }
 
-    // The final for an inbound MESSAGE outside a call's dialog — the 200 to one we took, the 488 to
-    // one we did not: each `Via:` line echoed in order (the response
+    // The final for an inbound MESSAGE outside a call's dialog — the 200 to one we took, the 480 or
+    // 488 to one we did not: each `Via:` line echoed in order (the response
     // travels the proxy chain back, RFC 3261 8.2.6.2; long header names only,
     // not the compact forms), From, To with
     // `toTag` added unless the request's To holds `tag=` (8.2.6.2 again),

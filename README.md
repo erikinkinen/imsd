@@ -69,13 +69,13 @@ session and root may place, answer and end calls; an ssh login may not.
 
 Off unless `SMS_OVER_IMS=1` is set in `/etc/imsd.env`. On, imsd sends texts
 over the IMS registration it already holds, through the SIM's service
-centre or the one `SMSC` names, and receives texts the network delivers over IMS, and
-announces a received text on its
-`net.catcrafts.IMS1.Messaging` interface. Apps that read ModemManager, such as
-Spacebar and Chatty, do not see texts that arrive this way; an app gets them
-by subscribing on the Messaging interface. The details are in
-AGENTS.md: the behaviour in §7.9, the interface in §8.4, what was verified
-on which network in §5.
+centre or the one `SMSC` names, and receives texts the network delivers over IMS;
+its store for received texts is `/var/lib/imsd/sms`, and a text in it stays
+until a messaging app deletes it. Apps that read ModemManager, such as Spacebar and
+Chatty, do not see texts that arrive this way; `imsd-messages`, the app built
+for imsd's `net.catcrafts.IMS1.Messaging` interface, shows them. The details are
+in AGENTS.md: the behaviour and the store in §7.9, the interface in §8.4,
+what was verified on which network in §5.
 
 ## Full config:
 
@@ -155,10 +155,12 @@ gain a key.
 | `Send(number, text, options)` | `ssa{sv} → s` (id); options: `status-report` (b, ask the SC to report delivery). Refused with `NotSupported` while SMS over IMS is off |
 | `GetStatus()` | `→ a{sv}`: `enabled` (b), `smsc` (s), `registered` (b), `subscribers` (u) |
 | `Subscribe()` | `→` nothing: the calling connection receives `Received` and `StateChanged` from now on (unicast, never broadcast: to subscribers, and a submission's `sent` / `failed` also to its `Send` caller); subscribe again when imsd's name reappears on the bus |
+| `List()` | `→ a(sa{sv})`: the stored messages it can read, by the arrival second on the phone's wall clock, then within a run the sequence number (a 1970 clock before the first time sync sorts first; the SC's `timestamp` is the real chronology), each the id and the dictionary `Received` carries |
+| `Delete(id)` | `s`: removes a stored message |
 | `Received` | `s a{sv}` (id, message: `from`, `text`, `timestamp` (the SC's, as `2026-10-16T22:50:00+02:00`), `received` (x), `sc`, `class` (i, -1 none), `pid` (y), `dcs` (y), `segments` (i), `message-waiting` (b), `port-dst`/`port-src` (u, when addressed to a port), `data` (ay, 8-bit data), `pdu` (ay, the SMS-DELIVER as received; of a concatenated message, the segment that completed it)) |
 | `StateChanged` | `s s s` (id, state, reason): `sent` (every segment accepted by the SC), `failed` (why), and with a status report `delivered` (every segment), `delivery-pending`, `delivery-failed` — each speaks for the whole message, never for one segment, and `delivery-pending` can come more than once |
 
-`Send` and `Subscribe` are gated by polkit's `net.catcrafts.IMS1.Messaging`.
+`Send`, `Subscribe`, `List` and `Delete` are gated by polkit's `net.catcrafts.IMS1.Messaging`.
 
 ## License
 

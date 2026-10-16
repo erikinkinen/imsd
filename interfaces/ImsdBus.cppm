@@ -9,12 +9,12 @@ bus side: the polkit gate in front of call control and messaging.
 The bus policies let any local account reach both names, so the session
 account can dial whatever it is called; whether a caller may place, answer
 or end a call is polkit's net.catcrafts.IMS1.Voice, and whether it may send
-a short message or subscribe to the message signals
-net.catcrafts.IMS1.Messaging
+a short message, subscribe to the message signals or list and delete
+the stored ones net.catcrafts.IMS1.Messaging
 (packaging/net.catcrafts.IMS1.policy), both shaped like ModemManager's
 Voice action: the active local session and root, not an ssh login, an
 inactive session or a system service account. Reads (status, the call
-list) stay open, as ModemManager's are to every local account, and the
+list, Messaging's GetStatus) stay open, as ModemManager's are to every local account, and the
 call signals reach them all; the message signals go to the
 connections Subscribe admitted through the same gate, a submission's
 outcome also to the connection that called Send.
@@ -74,7 +74,8 @@ void OnCheck(GObject* src, GAsyncResult* res, gpointer data) {
 export namespace imsd::bus {
 
 // The polkit actions: call control, and messaging — sending a short
-// message over IP and subscribing to the message signals.
+// message over IP, subscribing to the message signals, listing and
+// deleting the stored ones.
 inline constexpr char VoiceAction[] = "net.catcrafts.IMS1.Voice";
 inline constexpr char MessagingAction[] = "net.catcrafts.IMS1.Messaging";
 

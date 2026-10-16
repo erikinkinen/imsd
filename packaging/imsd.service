@@ -31,6 +31,9 @@ EnvironmentFile=-/run/imsd.env
 EnvironmentFile=-/etc/imsd.env
 # registration state (imsreg.state) + media stats live here
 StateDirectory=imsd
+# 0700: the store of received texts lives under it, and even the store's mtime would
+# tell any local account when a text arrived
+StateDirectoryMode=0700
 ExecStart=/usr/bin/imsd
 # registration: resume an existing SA when possible (avoids fresh-SA
 # throttles); a failed bring-up exits nonzero and systemd retries, as does

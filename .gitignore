@@ -10,5 +10,8 @@ imsd-*.tar.gz
 *.stats
 imsreg.state
 
-# SMS over IP's state: the next TP-MR (and its .tmp)
+# SMS over IP's state: the next TP-MR, and the store's records, the texts
+# with their numbers (and a .tmp of either)
 sms-tpmr*
+*.msg
+*.msg.tmp

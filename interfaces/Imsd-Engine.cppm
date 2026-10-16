@@ -39,7 +39,8 @@ again and is not handled again; one whose first Via line has no
 `branch=`, or an empty one, is never taken for a copy), and StatusReportBook with SameRecipient (a status
 report's match to the message that asked for one, TP-MR and recipient, and
 its word for the whole message), SmsWordOrder (the order of a message's
-words) and the ids (RunToken, SentSmsId, ReceivedSmsId). Pure std C++.
+words) and the ids (RunToken, SentSmsId, ReceivedSmsId), and the received-message store's record codec
+(FormatStoredSms/ParseStoredSms) and order (StoredSmsBefore). Pure std C++.
 */
 
 export module Imsd:Engine;
@@ -1297,12 +1298,103 @@ export namespace imsd::engine {
     // digits drawn once at the daemon's start — then a second, then a
     // counter. The token is what tells one run's ids from another's: the
     // wall clock reads 1970 until the first time sync, so a second alone
-    // repeats across runs.
+    // repeats across runs, and a client that deleted the daemon's copy of a
+    // text freed its name.
     std::string RunToken(std::uint32_t bits) { return std::format("{:08x}", bits); }
 
     std::string SentSmsId(std::string_view run, std::int64_t start, std::uint64_t n) { return std::format("ims-sms-{}-{}-{}", run, start, n); }
 
     std::string ReceivedSmsId(std::string_view run, std::int64_t at, std::uint64_t n) { return std::format("ims-sms-in-{}-{}-{}", run, at, n); }
+
+    // ---- the store of received messages (§7.9) ---------------------------
+
+    // A received message as the daemon keeps it until an app takes it
+    // (`List`/`Delete` on the Messaging interface, §8.4): its id, when it
+    // arrived (epoch seconds) and the message. One record per file,
+    // key=value lines; the sender, the text, the data and the PDU as hex
+    // (a sender or a text may hold any character). Absent keys read as
+    // their defaults; a record without an id, or with a number or hex
+    // value that does not parse, is no record.
+    struct StoredSms {
+        std::string id;
+        std::int64_t receivedAt = 0;
+        SmsReceived sms;
+    };
+
+    std::string FormatStoredSms(const StoredSms& r) {
+        auto hex = [](std::string_view s) { return imsd::util::ToHex(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(s.data()), s.size())); };   // lint-disable-line no-char-pointer
+        std::string out;
+        out += std::format("id={}\n", r.id);
+        out += std::format("received={}\n", r.receivedAt);
+        out += std::format("from={}\n", hex(r.sms.from));
+        out += std::format("sc={}\n", r.sms.sc);
+        out += std::format("timestamp={}\n", r.sms.scts);
+        out += std::format("class={}\n", r.sms.msgClass.value_or(-1));
+        out += std::format("pid={}\n", r.sms.pid);
+        out += std::format("dcs={}\n", r.sms.dcs);
+        out += std::format("segments={}\n", r.sms.segments);
+        out += std::format("message-waiting={}\n", r.sms.messageWaiting ? 1 : 0);
+        if (r.sms.portDst) out += std::format("port-dst={}\n", *r.sms.portDst);
+        if (r.sms.portSrc) out += std::format("port-src={}\n", *r.sms.portSrc);
+        out += std::format("text={}\n", hex(r.sms.text));
+        out += std::format("data={}\n", imsd::util::ToHex(r.sms.data));
+        out += std::format("pdu={}\n", imsd::util::ToHex(r.sms.tpdu));
+        return out;
+    }
+
+    // The store's order, oldest first: by the arrival second, then — two
+    // texts of one run in one second share the id's prefix — by the sequence
+    // number, which the shorter id carries the smaller of (as text, -10
+    // would sort before -9).
+    bool StoredSmsBefore(const StoredSms& a, const StoredSms& b) {
+        if (a.receivedAt != b.receivedAt) return a.receivedAt < b.receivedAt;
+        if (a.id.size() != b.id.size()) return a.id.size() < b.id.size();
+        return a.id < b.id;
+    }
+
+    std::optional<StoredSms> ParseStoredSms(std::string_view text) {
+        StoredSms r;
+        bool ok = true;
+        auto bytesOf = [&](std::string_view v) -> std::vector<std::uint8_t> {
+            if (v.empty()) return {};
+            auto b = imsd::util::FromHex(v);
+            if (!b) { ok = false; return {}; }
+            return *b;
+        };
+        auto stringOf = [&](std::string_view v) { auto b = bytesOf(v); return std::string(b.begin(), b.end()); };
+        auto intOf = [&](std::string_view v) -> std::int64_t {
+            std::int64_t n = 0;
+            auto [p, ec] = std::from_chars(v.data(), v.data() + v.size(), n);
+            if (ec != std::errc() || p != v.data() + v.size()) ok = false;
+            return n;
+        };
+        for (std::size_t pos = 0; pos < text.size();) {
+            const std::size_t nl = text.find('\n', pos);
+            std::string_view line = text.substr(pos, nl == std::string_view::npos ? std::string_view::npos : nl - pos);
+            pos = nl == std::string_view::npos ? text.size() : nl + 1;
+            const std::size_t eq = line.find('=');
+            if (eq == std::string_view::npos) continue;
+            std::string_view k = line.substr(0, eq);
+            std::string_view v = line.substr(eq + 1);
+            if (k == "id") r.id = std::string(v);
+            else if (k == "received") r.receivedAt = intOf(v);
+            else if (k == "from") r.sms.from = stringOf(v);
+            else if (k == "sc") r.sms.sc = std::string(v);
+            else if (k == "timestamp") r.sms.scts = std::string(v);
+            else if (k == "class") { const std::int64_t c = intOf(v); if (c >= 0) r.sms.msgClass = static_cast<int>(c); }
+            else if (k == "pid") r.sms.pid = static_cast<std::uint8_t>(intOf(v));
+            else if (k == "dcs") r.sms.dcs = static_cast<std::uint8_t>(intOf(v));
+            else if (k == "segments") r.sms.segments = static_cast<int>(intOf(v));
+            else if (k == "message-waiting") r.sms.messageWaiting = intOf(v) != 0;
+            else if (k == "port-dst") r.sms.portDst = static_cast<std::uint16_t>(intOf(v));
+            else if (k == "port-src") r.sms.portSrc = static_cast<std::uint16_t>(intOf(v));
+            else if (k == "text") r.sms.text = stringOf(v);
+            else if (k == "data") r.sms.data = bytesOf(v);
+            else if (k == "pdu") r.sms.tpdu = bytesOf(v);
+        }
+        if (!ok || r.id.empty()) return std::nullopt;
+        return r;
+    }
 
     // ---- retransmitted requests (RFC 3261 17.2.2) ------------------------
 

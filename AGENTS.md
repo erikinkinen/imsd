@@ -19,7 +19,7 @@ imsd does the whole IMS client itself: SIP registration with USIM AKA
 authentication over kernel IPsec (ESP), call signalling for outgoing and
 incoming calls, and the RTP media plane (AMR-WB, AMR, G.711) wired into
 PipeWire, and since 1.2.0 short messages over IMS (TS 24.341: the SIP MESSAGE
-carrying an RP-DATA, the Messaging interface —
+carrying an RP-DATA, a store for what arrives, the Messaging interface —
 §7.9). A stock mobile dialer — Plasma Dialer, or GNOME Calls under Phosh
 and GNOME Mobile — places and receives real VoLTE calls on a commercial
 network through it.
@@ -47,7 +47,7 @@ PipeWire. The verified device/carrier combinations are in the README.
 | `interfaces/Imsd-Aka.cppm` | `imsd::aka` — USIM AKA glue: the AKAv1-MD5 digest (RFC 3310), IMPI/IMPU/realm from IMSI + MCC/MNC, parsers for `qmicli --uim-get-card-status` and `mmcli` output, the AUTHENTICATE APDU and its response. |
 | `interfaces/Imsd-Ipsec.cppm` | `imsd::ipsec` — the two ESP SA pairs (TS 33.203) as `ip xfrm` argv lists, the Security-Server mechanism selection, and the reader that reconstructs SPIs/ports from `ip xfrm state`/`policy` text for a warm resume, and (1.0.0) `SaPeer`, the P-CSCF the kernel's pair is to, read from the `dir out` policies that carry imsd's fingerprint, `OwnXfrmDeleteCommands`, the deletes by exact key of what two rules select — the policies carrying imsd's fingerprint and the reqid-1/2 transport-mode ESP states in their direction or on the UE's ims-PDN address, whoever installed them (§12), and `FileNamesAnotherPair`, whether a state file's `spi_uc`/`spi_us` name the kernel's pair (unknown on either side decides nothing). |
 | `interfaces/Imsd-Messages.cppm` | `imsd::msg` — every SIP request and response imsd sends, built from an explicit `Context` and per-request variables so the builders are pure functions; `tests/Messages` is their suite, which calls every builder but `BuildInviteResponse` (`tests/Engine` checks the responses `CallMachine` builds with it). Also `IsEmergency`. Since 1.2.0 the SIP MESSAGE of SMS over IP (`BuildMessageSms`: an RP-DATA to the service centre's PSI, or an RP-ACK/RP-ERROR to the IP-SM-GW with In-Reply-To — TS 24.341 5.3.1.2 and 5.3.2.4), the `+g.3gpp.smsip` Contact tag behind `Context::smsOverIp`, `BuildResponse`, the final for an inbound MESSAGE outside a call's dialog (the 200, the 480, the 488): each `Via:` line echoed in order (the text layer reads long header names only, not RFC 3261 7.3.3's compact forms) and the To echoed with a tag added unless it already holds `tag=` (RFC 3261 8.2.6.2); in-dialog requests, a MESSAGE among them, and the shell's answers to any other request outside a call — a NOTIFY, an OPTIONS, a method it does not handle; not an INVITE, whose 486 while a call exists is `BuildInviteResponse`'s — keep `BuildResponse200`'s hop-by-hop shape; and `ScPsi`, the service centre's PSI from its international number — never a dialled-number guess. |
-| `interfaces/Imsd-Engine.cppm` | `imsd::engine` — the decisions as pure reducers: `CallMachine` (one call's dialog, returning `Action`s for the shell), `RegRecovery` (the registration recovery policy, §7.4) and, since 1.2.0, SMS over IP (TS 24.341): `SmsOutbound` (one short message of ours on its way to the service centre, segment by segment, returning `SmsAction`s) and `OnSmsMessage` (what an inbound MESSAGE outside a call's dialog leads to: its final, the message or status report it delivered, the delivery report to send), and `RecentTransactions` (an inbound request's retransmission — the same Call-ID, CSeq and Via branch within 32 s (`TimerJ`), the branch being the value of the first `branch=` of its first `Via:` line and a request with none or an empty one never matched — answered with the same final and not handled again); `SameRecipient` and `StatusReportBook`, a status report's match to the message that asked for one — TP-MR and recipient — and its word for the whole message, with `SmsWordOrder`, the order of a message's words: the submission's first, a report's held until then (§7.9); `RunToken`, `SentSmsId` and `ReceivedSmsId`, the ids (§8.4). |
+| `interfaces/Imsd-Engine.cppm` | `imsd::engine` — the decisions as pure reducers: `CallMachine` (one call's dialog, returning `Action`s for the shell), `RegRecovery` (the registration recovery policy, §7.4) and, since 1.2.0, SMS over IP (§7.9): `SmsOutbound` (one short message of ours on its way to the service centre, segment by segment, returning `SmsAction`s) and `OnSmsMessage` (what an inbound MESSAGE outside a call's dialog leads to: its final, the message or status report it delivered, the delivery report to send), and `RecentTransactions` (an inbound request's retransmission — the same Call-ID, CSeq and Via branch within 32 s (`TimerJ`), the branch being the value of the first `branch=` of its first `Via:` line and a request with none or an empty one never matched — answered with the same final and not handled again); `SameRecipient` and `StatusReportBook`, a status report's match to the message that asked for one — TP-MR and recipient — and its word for the whole message, with `SmsWordOrder`, the order of a message's words: the submission's first, a report's held until then (§7.9); `RunToken`, `SentSmsId` and `ReceivedSmsId`, the ids (§8.4); `StoredSms` with `FormatStoredSms`/`ParseStoredSms`, the record codec of the received-message store, and `StoredSmsBefore`, `List`'s order. |
 | `interfaces/Imsd-Qmi.cppm` | `imsd::qmi` — the QMI WDS request bytes `imsd-pcscf` sends (Bind Mux Data Port, Set IP Family, Get Packet Service Status, Get Current Settings, Get Profile Settings), the message/TLV parser, the P-CSCF list readers (0x22 flag, 0x23 IPv4, 0x24 FQDN, 0x2E IPv6 — the last one libqmi does not model). |
 | `interfaces/ImsdBus.cppm` | `imsd::bus` — the polkit gate in front of call control and messaging (`Gated`'s `Action` parameter names the action), shared by imsd and imsd-ofonod. GLib, so outside `imsd-core`. |
 | `implementations/main.cpp` | The `imsd` daemon shell: GLib main loop, GDBus service, sockets, subprocesses, the registration sequence and the run loop that pumps the core. |
@@ -63,7 +63,8 @@ PipeWire. The verified device/carrier combinations are in the README.
 Also ignored by `.gitignore`, and never to be committed: `*.raw`, `*.rtp`,
 `*.stats`, `imsreg.state`, `imsd-*.tar.gz` — captures and runtime state carry
 the subscriber's IMSI/MSISDN and network addresses — and, of SMS over IP's
-state, `sms-tpmr*` (the next TP-MR).
+state, `sms-tpmr*` (the next TP-MR), `*.msg` and `*.msg.tmp` (the store's
+records, the texts with their numbers).
 
 ## 3. Build products
 
@@ -158,7 +159,12 @@ word to the bus — the transactions themselves are `SmsOutbound` and
 `OnSmsMessage` (a submit report's routing to the message in flight, by
 In-Reply-To, else RP-MR, is theirs), and the report's match to the message
 that asked for one `SameRecipient`
-and `StatusReportBook`, all with tests.
+and `StatusReportBook`, all with tests. The received-message store (§7.9)
+keeps in the shell, among others, the `link(2)` publish and its retry with the next id,
+the sweep of `.tmp` files at the engine's start, `Delete`'s id check and its
+answers by the removal's outcome, `List`'s skip of a file that is no record and the delivery
+report a store failure leaves unchanged; the record codec and `List`'s
+order are the core's, with tests.
 
 ## 4. Building
 
@@ -387,7 +393,11 @@ What the suites pin:
   message's submission leaving the held word alone; the ids (`RunToken`,
   `SentSmsId`, `ReceivedSmsId`): eight zero-padded hex digits, the sent
   and the received shape, two tokens' ids apart at the same second and
-  counter;
+  counter, the longest received id no longer than 64 bytes;
+  and the store's record codec (`FormatStoredSms`/`ParseStoredSms`: a
+  full record round trip, defaults for absent keys, a value that does not
+  parse or a missing id refused) and `List`'s order (`StoredSmsBefore`: the arrival
+  second, then within a run the sequence number — -9 before -10);
   and `RecentTransactions`: a retransmitted request gets its final again,
   for 32 s (`TimerJ`); no branch, no match.
 
@@ -584,25 +594,32 @@ Rules:
   MESSAGE → 202, the submit report → `sent`; the dump of the 00:53 one shows
   a GSM 7-bit RP-DATA, its report's In-Reply-To naming our Call-ID); five
   texts received at 01:17 (one segment each, GSM 7-bit:
-  parsed, the RP-ACK delivery report sent and answered 202); a sixth
-  (SC time stamp 01:23:10, logged at 01:23:12) that arrived twice within a second
+  parsed, stored, the RP-ACK delivery report sent and answered 202,
+  `List` reading them back); a sixth (SC time stamp 01:23:10, logged at 01:23:12) that arrived twice within a second
   (`journal-0123-duplicate`; the dump that survives,
-  `mt-0123-duplicate-message-in`, came over UDP from the P-CSCF) and was
-  handled twice, two delivery reports, one of them refused 488, which is where the retransmission
-  absorption (`RecentTransactions`) came from; a
-  240-character text (01:33) sent as two segments (consecutive
+  `mt-0123-duplicate-message-in`, came over UDP from the P-CSCF) and became
+  two stored texts and two delivery reports, one of them refused 488, which is where the retransmission
+  absorption (`RecentTransactions`) came from; the
+  store surviving the restart that installed c57765a, a bench build ahead of
+  this history carrying the retransmission absorption (between 01:26 and
+  01:33: seven records before it, the duplicate's `Delete` over the live
+  bus at 01:28 leaving six — `r22-store-backup-and-delete-proof` and
+  `r22-sent-texts-2026-10-17-from-the-session-transcript`); a 240-character
+  text (01:33) sent as two segments (consecutive
   RP-MR/TP-MR, both 202 + RP-ACK) and received back (01:40) as two
-  segments (set 174, 159 + 102 bytes) reassembled (SC time stamp 01:40:26, the whole logged at 01:40:28: 240 bytes of
-  text in 2 segments, `journal-0133-mo-benches-and-0140-mt-concat`); a UCS-2
-  text with ü and ß, ❤, an emoji (surrogate pair) and Ω sent
+  segments (set 174, 159 + 102 bytes) reassembled byte-identical (SC time
+  stamp 01:40:26, the whole logged at 01:40:28; the text sent against the stored record,
+  `r22-sent-texts-2026-10-17-from-the-session-transcript` and
+  `r22-store-backup-and-delete-proof`); a UCS-2 text
+  with ü and ß, ❤, an emoji (surrogate pair) and Ω sent
   (35 units, TP-UDL 70) and received back decoded (DCS 08) — its trailing
   ✓ missing in the copy that came back (34 of its 35 units: the text sent,
   `r22-sent-texts-2026-10-17-from-the-session-transcript`, against the
   MESSAGE dump `mt-0140-last-segment-message-in`; origin open); sent on its
-  own, a one-character UCS-2 text arrived at 01:44 (3 bytes of text,
-  `journal-0144-checkmark-and-absorbed-retransmission`); that one-character text's MESSAGE
+  own, the ✓ arrived as a one-character UCS-2 text (its stored record,
+  `r22-store-backup-and-delete-proof`); that one-character text's MESSAGE
   retransmitted (01:44:24) and absorbed: answered again, not handled again
-  — one delivery report, 202; a text from the alphanumeric
+  — one stored text, one delivery report, 202; a text from the alphanumeric
   sender AUTHMSG at 01:47 (55 bytes, its report answered 202; the day's every
   arrival and report: `r24-phone-journal-authmsg-status-reports-2306`); and a
   text at 23:08 under a build whose 200, by the capture's heading, echoes
@@ -628,7 +645,13 @@ Rules:
   service centre is not an international number, a
   delivery report the flow could not
   send, a concatenated set aged out after its 30 min, a bus object or
-  interface that does not register (§7.8). Not searched for, as they write no journal line of their own: a submit report without
+  interface that does not register (§7.8), the store's Exists path (a name the store already holds: the next id
+  tried), a store failure under this code (`NOT
+  stored`, the signal still out, the RP-ACK kept — the one bench,
+  `store-refused-2026-10-18-0136`, ran the build that answered RP-ERROR,
+  since taken out; the start sweep itself was reached,
+  `r14-tip-sanity-2026-10-18-0408`: `sms store: 1 stale temporary file(s)
+  removed`). Not searched for, as they write no journal line of their own: a submit report without
   In-Reply-To taken by its RP-MR (the one dumped carries In-Reply-To) or one whose In-Reply-To
   lists ours among several Call-IDs, a delivered MESSAGE whose
   Call-ID holds an ASCII control character or a space, or whose P-Asserted-Identity lists several
@@ -636,10 +659,8 @@ Rules:
   (`AwaitFinal` → `OnSmsResponse`), a queued message started inside a REGISTER wait, a MESSAGE
   inside a call's dialog, a stop with a message queued or in flight. The reducers for the arms of both sentences but the shell
   paths — the final's routing inside `AwaitFinal`, the delivery report the
-  flow could not send, `LoadSmsParameters`' refusals, the MESSAGE
-  inside a call's dialog, the queue's two
-  and the bus object's registration — are pinned in
-  `tests/Engine` — but for EF_SMSP's parser and the reassembler's age-out (`Purge`, given an age), which `tests/Sms` pins, and `HeaderUri`'s reading of a header's value, which `tests/Sip` pins; the Messaging
+  flow could not send, `LoadSmsParameters`' refusals, the MESSAGE inside a call's dialog, the queue's two, the store's two and the bus object's registration —
+  are pinned in `tests/Engine` — but for EF_SMSP's parser and the reassembler's age-out (`Purge`, given an age), which `tests/Sms` pins, and `HeaderUri`'s reading of a header's value, which `tests/Sip` pins; the Messaging
   interface's `Send`, `GetStatus`, `Subscribe` and `StateChanged` ran on
   the host's session bus in dev mode (2026-10-16: two `Send`s answered
   with ids and failed `imsd is not registered`; 2026-10-17: three
@@ -647,7 +668,13 @@ Rules:
   sender — where only the subscriber and the sender heard the
   `StateChanged`; 2026-11-19, on a private session bus with the setting
   off: `enabled` false, `Send` refused with `NotSupported`, `Subscribe`
-  answered).
+  answered); the store's `List`/`Delete` on the same bus
+  (2026-10-17), and in dev mode on a private session bus (2026-11-19)
+  `List` skipping a file that is no record, with its journal line, and
+  four of `Delete`'s answers: `InvalidArgs` for a string that is no id;
+  `IOError` for a record in a store directory
+  made unwritable, the record still listed; the removal once it was
+  writable; `FileNotFound` for an id with no record.
   Reached from 2026-10-18 02:17 (`smsc-override-2026-10-18-0217`): the
   `SMSC=` override — `SMSC=+31653131313` gives `service centre +31653131313
   (SMSC=)` and a `Send` through it reaches `sent`; `SMSC=abc` gives
@@ -728,9 +755,9 @@ Beyond the rules:
 `/net/catcrafts/IMS1`, interface `net.catcrafts.IMS1`; the frozen ABI, §8).
 The bus policy `packaging/net.catcrafts.IMS1.conf` lets any local account
 reach it; placing, answering and ending a call is polkit's
-`net.catcrafts.IMS1.Voice`, sending a short message over IP and subscribing
-to the message signals `net.catcrafts.IMS1.Messaging`
-(`packaging/net.catcrafts.IMS1.policy`, both
+`net.catcrafts.IMS1.Voice`, sending a short message over IP, subscribing
+to the message signals, listing and deleting the stored ones
+`net.catcrafts.IMS1.Messaging` (`packaging/net.catcrafts.IMS1.policy`, both
 shaped like
 ModemManager's Voice action: the active local session and root — not an ssh
 login, an inactive session or a system service account). Reads (`GetStatus`,
@@ -745,7 +772,10 @@ terminating requests, media reaping, the keepalive refresh); the GLib main
 loop owns the bus. D-Bus method calls push commands to the engine queue;
 engine events reach the bus through `g_idle_add`, where the calls table and
 the status snapshot live (main thread only). The Messaging interface's
-`Subscribe` keeps its subscriber set on the main thread as well (§7.9).
+`Subscribe` keeps its subscriber set on the main thread as well, and
+`List` and `Delete` read and unlink the received-message store there while
+the engine thread writes it — safe through the `.tmp` + `link(2)` publish
+(§7.9).
 
 Per answered call imsd forks `imsd-media` (`IMSD_MEDIA`, default next to the
 `imsd` binary, else `/usr/libexec/imsd-media`) with the addresses, ports and
@@ -1359,6 +1389,7 @@ account `user`, its old default.
 | `/var/lib/imsd/imsreg.state` (`STATE_FILE`) | imsd | the registration context for a warm resume |
 | `/var/lib/imsd/*.stats`, `*.rtp`, `*.raw` | imsd, imsd-media | per-call media stats, raw RTP (`RTP_DUMP`), SIP dumps (`DUMP_SIP`; mode 0600 — they carry the IMSI/MSISDN) |
 | `/var/lib/imsd/sms-tpmr` | imsd | the next TP-MR, one decimal number, written when a message's segments take their TP-MRs (§7.9) |
+| `/var/lib/imsd/sms/<id>.msg` | imsd | received short messages until an app deletes them (§7.9, `List`/`Delete`): the texts, mode 0600 in a 0700 directory |
 | `$XDG_STATE_HOME/imsd/` (else `~/.local/state/imsd/`), `$XDG_RUNTIME_DIR/imsd.holds` (else `/tmp/imsd.holds`) | imsd | the same files for a non-root (`--session`) run |
 
 ### 7.8 Journal vocabulary
@@ -1511,6 +1542,12 @@ Lines the operator (and the scripts) look for, all prefixed `imsd: `:
   description does not parse (nothing is registered) and `<interface> not
   registered at /net/catcrafts/IMS1: <error>` for an interface the bus
   refuses; the daemon runs on without it.
+- The store (§7.9): `sms <id>: stored (N kept until an app deletes them)`;
+  `sms store: <id> exists already; taking the next id`; `sms store: N stale
+  temporary file(s) removed` (at the engine's start); `sms <id>: NOT
+  stored — <why>; the bus signal is its only delivery`; `sms <id>: deleted
+  from the store`; `sms <id>: not deleted from the store: <reason>`; `sms
+  store: <path> is no record; skipped`.
 - `idle: no SIM — nothing to do; systemctl start imsd when that changes`
   (or `idle: no ims PDN from the network — …` from `IMSD_IDLE`; `idle: no
   P-CSCF — none configured (PCSCF=), none discovered (see the ims-pdn-up
@@ -1578,6 +1615,53 @@ folded onto further lines the first is read (7.3.1 allows both).
   handled again: no second text, no second delivery report (of the
   bench's two, one was refused with 488, §5). The table is this run's: a copy
   that comes after an imsd restart is handled as a new MESSAGE.
+- **The store.** A received message is written to
+  `/var/lib/imsd/sms/<id>.msg` (mode 0600, the directory 0700; whole to a
+  `.tmp` beside it, then `link(2)`ed to its name) before the bus hears
+  `Received`, and stays until `Delete` — the daemon is the message store
+  the way the modem's memory is for ModemManager, so a whole text that
+  arrives while no app runs, or none exists, is not lost (a concatenated
+  one's earlier segments wait in memory until the set is whole — the
+  **Receiving** bullet below); `List` is an app's way
+  in. The record is key=value lines, the sender, the text, the data and
+  the PDU as hex (`FormatStoredSms`/`ParseStoredSms` in `Imsd:Engine`,
+  pinned by `tests/Engine`); the id is this run's token (eight hex digits
+  drawn once at start), the arrival's epoch second and a per-start
+  sequence number — another run gives the same id only with the same
+  token, second and number — and the record is published with `link(2)`,
+  which refuses a name the store already holds — the next number is
+  tried, never a replacement. A `.tmp` a crash left — an orphan, or a
+  record's second name — is removed when the engine next starts (`sms store: N stale
+  temporary file(s) removed`; a start that exits before the engine runs
+  leaves it, and one the sweep cannot unlink stays unreported); `Delete`
+  leaves `.tmp` names alone. `received` is that wall clock: before a boot's first time
+  sync it reads 1970, and `List`'s oldest-first order follows it, so an
+  app that cares orders by the SC's `timestamp`. A store failure is logged,
+  the signal still goes out, and the delivery report stays an RP-ACK —
+  the message is then the listener's or nobody's. Not the protocol's
+  refusal, RP-ERROR cause 22 "memory capacity exceeded", because it is
+  half of a mechanism — the other half, the UE's memory-available
+  notification (RP-SMMA, TS 24.341 5.3.2.5), imsd does not send; a refused last segment would also
+  lose its set, since the reassembler forgets a set the moment it is
+  whole. The refusal was built and benched on KPN (2026-10-18: the store
+  made unwritable, the text refused; the same text came again five
+  minutes later, the store writable by then, and was stored, and a later
+  text came at once)
+  and taken out again; no other core is measured. The refusal with the
+  notification and a probe of the store, and a reassembly that survives a
+  refused segment, are a later release's work. No cap on the count. Why a store at all
+  (Jorijn, 2026-10-17, on the recommendation): the bus queues nothing for
+  an absent listener; the 200 goes out first, then the store write, then
+  `Received` is handed to the bus thread and after that the RP-ACK, when one goes — the
+  signal goes whenever the main loop runs, and neither waits on a listener —
+  a signal
+  alone loses
+  every text that arrives between boot and the session, during an app's
+  restart or upgrade, or on a phone whose app is no daemon. The
+  storage-free alternative — refuse delivery with RP-ERROR cause 22
+  (memory capacity exceeded) while no app is attached and send RP-SMMA
+  when one appears — is
+  protocol-correct but needs an attach registry; not taken.
 - **The service centre.** `SMSC=` when set, else EF_SMSP record 1 read
   with `qmicli --uim-read-record` at bring-up (`LoadSmsParameters`): its
   TS-Service-Centre-Address is the RP-DATA's destination byte for byte
@@ -1627,8 +1711,8 @@ folded onto further lines the first is read (7.3.1 allows both).
   concatenated one reassembled (`Reassembler`, in memory: a set to
   which no segment has come for 30 min is dropped at the run loop's next pass with a journal line
   naming the sender, the set and the segments held, and an imsd restart between segments —
-  an upgrade's, a `Restart=` — loses the set; a store of parts is a later release's work)
-  and handed to the bus whole as
+  an upgrade's, a `Restart=` — loses the set; a store of parts is a later release's work,
+  with the refusal of the store bullet) and handed to the bus whole as
   `Received`; each segment
   is acknowledged with an RP-ACK carrying the SMS-DELIVER-REPORT in a
   MESSAGE to the IP-SM-GW — the delivered MESSAGE's P-Asserted-Identity,
@@ -1673,25 +1757,30 @@ folded onto further lines the first is read (7.3.1 allows both).
   is not ours (5.3.1.2), or ours once the message has ended (its report's wait run out, judged by
   the shell; a failure; sent) or its segment was superseded by the next, which
   gets the same answer; one without In-Reply-To for no message in flight,
-  200. Nothing is stored: a message that reaches the bus while no app
-  listens is in the journal (sender, size, time — never the text) and
-  nowhere else but `DUMP_SIP`'s raw dump of the last MESSAGE. Class 2 messages are not written to the (U)SIM; RP-SMMA
-  (memory available) is never sent; nothing is done by TP-PID — a short
+  200. The journal names a received message's sender, size and time,
+  not its text (§12 has the cases in which a text does reach it); the text
+  is in the store (the store bullet above) until
+  an app deletes it — unless it was not stored (`NOT stored`, the
+  store bullet). Class 2 messages are not written to the (U)SIM; RP-SMMA (memory
+  available) is never sent; nothing is done by TP-PID — a short
   message type 0, which TS 23.040 9.2.3.9 has an MS acknowledge, discard
-  and not show, is handed over like any text, its `pid` (0x40) the
-  consumer's to act on, a Replace Short Message type replaces nothing and
-  a (U)SIM data download is not passed to the card; a class 0 message is
-  handed over like any other, its `class` the consumer's to act on; a 7-bit text under a national language shift
+  and not show, is stored and handed over like any text, its `pid` (0x40)
+  the consumer's to act on, a Replace Short Message type replaces nothing
+  and a (U)SIM data download is not passed to the card; a class 0 message
+  is stored like any other, its `class` the consumer's to act on; a 7-bit text under a national language shift
   table (TS 23.040 9.2.3.24.15 and 9.2.3.24.16, the header's elements 0x24
   and 0x25) is read with the default tables, and a compressed text (TS
   23.038 4: bit 5 of the coding scheme) as if it were not compressed.
 - **The bus** (§8.4): `net.catcrafts.IMS1.Messaging` on the same object,
-  additive to the frozen interface; `Send` and `Subscribe` gated by
+  additive to the frozen interface; `Send`, `Subscribe`, `List` and `Delete` gated by
   `net.catcrafts.IMS1.Messaging`, the signals unicast to the subscribed
   connections (the submission's `sent` / `failed` also to the `Send`
   caller's), never broadcast. Spacebar (ModemManager-Qt) and Chatty
   (libmm-glib) read ModemManager's Messaging interface, which imsd cannot
-  stand in for: a messaging app has to speak this one.
+  stand in for; `imsd-messages`, the app built for this interface, speaks
+  it (its first run against imsd on the dev phone: 2026-10-18 01:21–01:36)
+  — its flatpak on the `flatpak.catcrafts.net` remote accompanies this
+  release.
 
 ## 8. D-Bus ABI and desktop integration
 
@@ -1815,21 +1904,24 @@ busctl --user call org.ofono / org.ofono.Manager GetModems
 
 Short messages over IP (§7.9), on the object `/net/catcrafts/IMS1` beside
 the frozen interface (§8.1's; "the frozen interface" in this document stays
-its name). This one is frozen as of 1.2.0 as well. The members, their
-signatures, the keys' names, types and meanings, the state words and the
-error names stay as they are; a dictionary imsd gives may gain a key, which
-a consumer ignores when it does not know it.
+its name). This one is frozen as of 1.2.0 as well: an app outside this
+repository consumes it (`imsd-messages`). The members, their signatures, the
+keys' names, types and meanings, the state words and the error names stay as
+they are; a dictionary imsd gives may gain a key, which a consumer ignores
+when it does not know it.
 
 | Member | Signature |
 |---|---|
 | `Send(number, text, options)` | `ssa{sv} → s` (the message's id, `ims-sms-<run>-<start>-<N>`: this run's token — eight hex digits drawn at the daemon's start —, its start second and a counter; a later run gives the same id only if it draws the same token and starts in the same second, and a received id (`ims-sms-in-<run>-<epoch>-<N>`) only with the same token, arrival second and counter; a client keys `StateChanged` by id); options: `status-report` (b). `org.freedesktop.DBus.Error.NotSupported` while `SMS_OVER_IMS` is off |
-| `GetStatus()` | `→ a{sv}`: `enabled` (b, the daemon's configuration — answered before the first registration too), `smsc` (s, the service centre as of the daemon's last status snapshot, the one the frozen `GetStatus` answers from — so empty before a run's first, and when none is known), `registered` (b), `subscribers` (u) |
+| `GetStatus()` | `→ a{sv}`: `enabled` (b, the daemon's configuration — answered before the first registration too), `smsc` (s, the service centre as of the daemon's last status snapshot, the one the frozen `GetStatus` answers from — so empty before a run's first, and when none is known), `registered` (b), `subscribers` (u). No count of the store: `GetStatus` is the open read, and a count would tell any local account when a text arrived; `List`'s length is behind the gate |
 | `Subscribe()` | `→` nothing: the caller's connection receives the two signals below from now on, until it closes. It succeeds while SMS over IP is off too (only `Send` is refused then); a consumer reads `enabled` for that state |
+| `List()` | `→ a(sa{sv})`: the stored messages it can read, by the arrival second on the phone's wall clock, then within a run the sequence number — oldest first on a synced clock (a 1970 second before the first time sync sorts first; the SC's `timestamp` is the chronology, §7.9) — each the id and the same dictionary `Received` carries (its `received` the arrival time) |
+| `Delete(id)` | `s`: removes a stored message; `org.freedesktop.DBus.Error.InvalidArgs` for an empty string, one over 64 bytes or one with a character other than an ASCII letter, an ASCII digit or `-`; `org.freedesktop.DBus.Error.FileNotFound` for any other string when the removal found no file; `org.freedesktop.DBus.Error.IOError`, with the system's reason, when the removal failed — a record that is there is kept |
 | `Received` | `s a{sv}` — unicast to each subscriber (id `ims-sms-in-<run>-<epoch>-<N>`; `from` s, `text` s, `timestamp` s (the SC's, with its offset: `2026-10-16T22:50:00+02:00`), `received` x (epoch), `sc` s, `class` i (-1: none), `pid` y, `dcs` y, `segments` i, `message-waiting` b, `port-dst`/`port-src` u when the header addresses a port, `data` ay for 8-bit data, `pdu` ay — the SMS-DELIVER as received; of a concatenated message, the segment that completed the set, the last to arrive) |
 | `StateChanged` | `s s s` — unicast to each subscriber, and the submission's `sent` / `failed` also to the connection that called `Send` (id, state, reason): `sent` / `failed` for the submission, `delivered` / `delivery-pending` / `delivery-failed` from a status report — each speaks for the whole message, never for one segment, and `delivery-pending` can come more than once; `delivered` only when every segment's report is in the completed class (§7.9; the reason carries the SC's status word). The words of one message come in this order: the submission's first — `sent`, or `failed`, after which nothing follows — and a status report's only after `sent` (a report the SC sends while a later segment is still on its way is held until the submission ends; a submission whose every segment the SC reported delivered before its last submit report came ends as `sent` then `delivered`), so a consumer applies each word as it comes. Every string of the two signals is valid UTF-8: a `failed` reason can hold the network's text (a refused final's, `RefusalSummary`), so the emission makes it valid — bytes that are not UTF-8 become U+FFFD, and a NUL byte ends the string (the `Received` strings are the codecs' own) |
 
-`Send` and `Subscribe` are gated by polkit's `net.catcrafts.IMS1.Messaging`
-through the same `imsd-bus` gate (`Gated`'s `Action` parameter);
+`Send`, `Subscribe`, `List` and `Delete` are gated by polkit's
+`net.catcrafts.IMS1.Messaging` through the same `imsd-bus` gate (`Gated`'s `Action` parameter);
 `GetStatus` is a read. The signals are never broadcast: a D-Bus broadcast
 reaches every account the bus policy lets receive from imsd, which polkit
 cannot narrow, so `Received` and `StateChanged` are emitted unicast to the
@@ -2019,14 +2111,16 @@ only the imsd side of its bus choice.
   path stays live for any direct upgrade from an older daemon.
 - **Never commit captures or state** (`*.raw`, `*.rtp`, `*.stats`,
   `imsreg.state`): they carry the subscriber's identity.
-  SMS over IP's state stays out likewise: `sms-tpmr`, the next TP-MR.
+  SMS over IP's state stays out likewise: `sms-tpmr`, the next TP-MR, and
+  the store's `*.msg`, the texts with their numbers.
 
 ## 12. Security considerations
 
 - imsd runs as root (xfrm, qmicli). Its attack surface on the bus is the
   frozen ABI (§8.1) and, since 1.2.0, the Messaging interface on the same
   object (§8.4), the writes of both polkit-gated (§7.1: the Voice and the
-  Messaging action). Do not add an
+  Messaging action; `Delete` unlinks a record under `/var/lib/imsd/sms` as
+  root behind it). Do not add an
   ungated write member, and do not add a root translation daemon that
   forwards calls without gating its own callers through `imsd-bus`.
 - imsd deletes by exact key what two rules select, whoever installed it. A
@@ -2075,7 +2169,11 @@ only the imsd side of its bus choice.
   under `SMS_OVER_IMS=1` (refused with 480 without it), from the P-CSCF over the SA
   or in plaintext from any address that reaches the server ports on the ims
   PDN — imsd checks neither the source nor the sender, and `from` is
-  the TPDU's TP-OA, decoded and unchecked.
+  the TPDU's TP-OA, decoded and unchecked;
+  the store under `/var/lib/imsd/sms` holds the texts, 0600 in a 0700
+  directory under a 0700 state directory (`StateDirectoryMode`: even the
+  store directory's mtime would tell another account when a text arrived),
+  until an app deletes them.
   `Received` and `StateChanged` go unicast to the connections `Subscribe`
   admitted through the Messaging action — a submission's `sent`/`failed`
   also to the connection that called `Send`, admitted by the same action —

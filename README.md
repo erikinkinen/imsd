@@ -131,9 +131,12 @@ A new desktop needs a new translation daemon, not changes here.
 
 ## License
 
-GPL-3.0-only — see [LICENSE](LICENSE).
+GPL-3.0-only - see [LICENSE](LICENSE).
+
+## Funding
+
+https://catcrafts.net/shop/donation - see [FUNDING](FUNDING.yml)
 
 ## Copyright
 
-Copyright (C) 2026 Catcrafts®
-catcrafts.net
+Copyright (C) 2026 Catcrafts® [catcrafts.net](https://catcrafts.net/)

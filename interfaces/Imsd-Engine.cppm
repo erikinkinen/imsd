@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // SPDX-FileCopyrightText: Copyright (C) 2026 Catcrafts®
 
-// lint-disable-file fixed-width-types
 /*
 Imsd:Engine — the daemon's decisions as pure reducers: the call state
 machine (CallMachine), the registration recovery policy (RegRecovery,
@@ -1322,7 +1321,7 @@ export namespace imsd::engine {
     };
 
     std::string FormatStoredSms(const StoredSms& r) {
-        auto hex = [](std::string_view s) { return imsd::util::ToHex(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(s.data()), s.size())); };   // lint-disable-line no-char-pointer
+        auto hex = [](std::string_view s) { return imsd::util::ToHex(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(s.data()), s.size())); };
         std::string out;
         out += std::format("id={}\n", r.id);
         out += std::format("received={}\n", r.receivedAt);
@@ -1503,7 +1502,7 @@ export namespace imsd::engine {
             r.actions.push_back(SmsAction{SmsAction::Type::Log, std::format("short message over IP from {} ({} bytes) while SMS_OVER_IMS is off: 480", from, body.size())});
             return r;
         }
-        std::span<const std::uint8_t> bytes(reinterpret_cast<const std::uint8_t*>(body.data()), body.size());   // lint-disable-line no-char-pointer
+        std::span<const std::uint8_t> bytes(reinterpret_cast<const std::uint8_t*>(body.data()), body.size());
         r.rp = imsd::sms::ParseRp(bytes, true);
         if (!r.rp) {
             r.actions.push_back(SmsAction{SmsAction::Type::Log, std::format("MESSAGE from {} with {} bytes that are no RP message: {}", from, body.size(), imsd::util::ToHex(bytes))});

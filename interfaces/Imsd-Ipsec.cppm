@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // SPDX-FileCopyrightText: Copyright (C) 2026 Catcrafts®
 
-// lint-disable-file fixed-width-types
 /*
 Imsd:Ipsec — IMS security-association plumbing expressed as `ip xfrm` command
 lines, plus a reader for an SA already installed in the kernel.

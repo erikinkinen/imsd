@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // SPDX-FileCopyrightText: Copyright (C) 2026 Catcrafts®
 
-// lint-disable-file fixed-width-types
 // Imsd:Aka unit tests — the AKAv1-MD5 digest against a vector cross-computed
 // with the Python reference, identity assembly, the qmicli/mmcli text
 // parsers (fed real device output), and the AUTHENTICATE APDU build/parse.

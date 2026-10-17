@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // SPDX-FileCopyrightText: Copyright (C) 2026 Catcrafts®
 
-// lint-disable-file fixed-width-types
 // Imsd:Sdp unit tests — offer building (byte-exact) and answer parsing
 // (payload-type preference, octet-align, address family). The IPv6 answer
 // mirrors what a live commercial IMS core actually returns (AMR-WB pt=97

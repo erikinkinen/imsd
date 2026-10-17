@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // SPDX-FileCopyrightText: Copyright (C) 2026 Catcrafts®
 
-// lint-disable-file fixed-width-types
 // Imsd:Sip unit tests — header access, status-line parsing, granted-expires
 // extraction, caller-identity extraction, and the TCP frame buffer (split
 // delivery, keepalive pongs, pipelined messages). These pin the module's

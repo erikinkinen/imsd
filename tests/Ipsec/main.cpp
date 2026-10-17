@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // SPDX-FileCopyrightText: Copyright (C) 2026 Catcrafts®
 
-// lint-disable-file fixed-width-types
 // Imsd:Ipsec unit tests — the `ip xfrm` setup command sequence (byte-exact
 // argv), the warm-SA reader, fed `ip xfrm state`/`policy` output in the
 // exact shape captured from a registered FP6 (addresses/keys synthetic), and

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // SPDX-FileCopyrightText: Copyright (C) 2026 Catcrafts®
 
-// lint-disable-file fixed-width-types
 /*
 Imsd:Qmi — the bytes of the QMI WDS exchanges imsd-pcscf has with the modem
 to learn the ims PDN's P-CSCF list, and the readers of the answers.

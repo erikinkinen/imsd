@@ -10,7 +10,7 @@
 #
 #   packaging/make-sysroot.sh [dir]        # default: ~/.cache/imsd/sysroot-aarch64-alpine
 #   crafter-build -- --target=aarch64-alpine-linux-musl --sysroot=<dir> \
-#       --march=… --mtune=…                # the phone's values: AGENTS.md §4.3
+#       --march=… --mtune=…                # the phone's values: AGENTS.md §4.2
 set -eu
 
 SYSROOT="${1:-$HOME/.cache/imsd/sysroot-aarch64-alpine}"

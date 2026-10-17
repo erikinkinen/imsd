@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // SPDX-FileCopyrightText: Copyright (C) 2026 Catcrafts®
 
-// lint-disable-file fixed-width-types
 // Imsd:Util unit tests — MD5 against the RFC 1321 test suite, base64/hex
 // decoding, host/port formatting, the RFC 5952 canonical IPv6 text and the
 // address-list parser, and the deterministic-seed RNG. MD5 and

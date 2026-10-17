@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // SPDX-FileCopyrightText: Copyright (C) 2026 Catcrafts®
 
-// lint-disable-file fixed-width-types no-char-pointer
 /*
 imsd-pcscf — prints the P-CSCF list the network delivered in the ims PDN's
 Protocol Configuration Options, read from the modem over QMI.

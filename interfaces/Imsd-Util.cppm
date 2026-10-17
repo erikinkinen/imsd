@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // SPDX-FileCopyrightText: Copyright (C) 2026 Catcrafts®
 
-// lint-disable-file fixed-width-types
 /*
 Imsd:Util — small self-contained primitives the rest of the engine builds on:
 random SIP tokens, IPv6 detection + host/port formatting, the RFC 5952

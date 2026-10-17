@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // SPDX-FileCopyrightText: Copyright (C) 2026 Catcrafts®
 
-// lint-disable-file fixed-width-types
 /*
 Imsd:Sms — the short message codecs SMS over IP rides on (TS 24.341 carries
 the same bytes a 2G/3G phone puts in an RP-DATA, inside a SIP MESSAGE body of

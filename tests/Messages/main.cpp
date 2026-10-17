@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // SPDX-FileCopyrightText: Copyright (C) 2026 Catcrafts®
 
-// lint-disable-file fixed-width-types
 // Imsd:Messages unit tests — the initial and the protected REGISTER and the INVITE
 // compared byte-for-byte against a reference message cross-generated from the
 // Python VoLTE stack with pinned tags/branches/SPIs; their variants and the other

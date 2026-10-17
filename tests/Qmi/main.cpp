@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // SPDX-FileCopyrightText: Copyright (C) 2026 Catcrafts®
 
-// lint-disable-file fixed-width-types
 // Imsd:Qmi unit tests — the request bytes imsd-pcscf sends (pinned to the
 // bytes the dev-phone probe sent, which are protocol only), a Get Current
 // Settings answer in the exact TLV shape the Fairphone 6's modem returned

@@ -6,7 +6,7 @@ name: package
 # plain 'apk upgrade' without an fp6-img image run.
 #
 # Build: crafter-build cross-compiles against an Alpine aarch64 sysroot
-# (packaging/build-package.sh — AGENTS.md §4.3's cross-compiling flow), the
+# (packaging/build-package.sh — AGENTS.md §4.2's cross-compiling flow), the
 # test suite runs natively, and packaging/APKBUILD.binary wraps the result.
 # crafter-build is the Crafter.Build Flatpak, and bubblewrap inside the job
 # container needs a privileged runner: the job runs on the `flatpak` label

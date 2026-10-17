@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // SPDX-FileCopyrightText: Copyright (C) 2026 Catcrafts®
 
-// lint-disable-file fixed-width-types
 // Imsd:Sms unit tests — the short message codecs byte for byte: the GSM
 // 7-bit alphabet, its extension table and the septet packing (the classic
 // "hellohello" vector), UCS-2, the address fields, SMS-SUBMIT (the classic

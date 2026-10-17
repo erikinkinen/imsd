@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // SPDX-FileCopyrightText: Copyright (C) 2026 Catcrafts®
 
-// lint-disable-file fixed-width-types no-char-pointer
 /*
 ImsdBus — what the two system-bus daemons (imsd, imsd-ofonod) share on the
 bus side: the polkit gate in front of call control and messaging.

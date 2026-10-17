@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // SPDX-FileCopyrightText: Copyright (C) 2026 Catcrafts®
 
-// lint-disable-file fixed-width-types
 // Imsd:Engine unit tests — the call state machine driven through recorded
 // network dialogs. Outgoing: reliable-18x PRACK, 2xx ACK + media start,
 // media-plane far-end hangup, local hang-up (CANCEL before answer, BYE
@@ -1256,7 +1255,7 @@ int main() {
         auto findSms = [](const std::vector<SmsAction>& a, SmsAction::Type t) -> const SmsAction* { for (const auto& x : a) if (x.type == t) return &x; return nullptr; };
         auto bodyRp = [](std::string_view msg) {
             std::string_view body = imsd::sip::Body(msg);
-            return ParseRp(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(body.data()), body.size()), false);   // lint-disable-line no-char-pointer
+            return ParseRp(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(body.data()), body.size()), false);
         };
         auto final = [](std::string_view callid, int code, std::string_view text) { return std::format("SIP/2.0 {} {}\r\nCall-ID: {}\r\nCSeq: 1 MESSAGE\r\nContent-Length: 0\r\n\r\n", code, text, callid); };
         const auto kpnSc = *imsd::util::FromHex("07911356131313f3");

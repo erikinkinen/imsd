@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // SPDX-FileCopyrightText: Copyright (C) 2026 Catcrafts®
 
-// lint-disable-file fixed-width-types no-char-pointer
 /*
 imsd-media — the RTP media leg for a userspace VoLTE call, spawned as its
 own process by the daemon (imsd) exactly as the Python prototype spawned

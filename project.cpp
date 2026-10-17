@@ -1,11 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // SPDX-FileCopyrightText: Copyright (C) 2026 Catcrafts®
 
-// lint-disable-file no-char-pointer
 import std;
 import Crafter.Build;
-#pragma crafter dependency "https://forgejo.catcrafts.net/Catcrafts/Crafter.LintRules.git" commit "e906f797da2cd0b1776dd1b420f9b04d3cd24baf"
-import Crafter.LintRules;
 namespace fs = std::filesystem;
 using namespace Crafter;
 
@@ -120,7 +117,6 @@ extern "C" Configuration CrafterBuildProject(std::span<const std::string_view> a
             ofonod.GetInterfacesAndImplementations(ifaces, impls);
         }
         ApplyGioFlags(ofonod);
-        LintRules::AddRules(ofonod);
         return ofonod;
     }
     if (wantDialerd) {
@@ -136,7 +132,6 @@ extern "C" Configuration CrafterBuildProject(std::span<const std::string_view> a
             dialerd.GetInterfacesAndImplementations(ifaces, impls);
         }
         ApplyGioFlags(dialerd);
-        LintRules::AddRules(dialerd);
         return dialerd;
     }
     if (wantMedia) {
@@ -153,7 +148,6 @@ extern "C" Configuration CrafterBuildProject(std::span<const std::string_view> a
         }
         media.linkFlags.push_back("-ldl");       // dlopen the AMR-WB codecs
         media.linkFlags.push_back("-lpthread");  // std::jthread playout/mic
-        LintRules::AddRules(media);
         return media;
     }
 
@@ -196,7 +190,6 @@ extern "C" Configuration CrafterBuildProject(std::span<const std::string_view> a
             std::array<fs::path, 1> impls = { "implementations/pcscf" };
             pcscf.GetInterfacesAndImplementations(ifaces, impls);
         }
-        LintRules::AddRules(pcscf);
         return pcscf;
     }
 
@@ -228,8 +221,6 @@ extern "C" Configuration CrafterBuildProject(std::span<const std::string_view> a
     cfg.AddTest("Sip").Dependencies({ Core.get() });
     cfg.AddTest("Sdp").Dependencies({ Core.get() });
     cfg.AddTest("Sms").Dependencies({ Core.get() });
-
-    LintRules::AddRules(cfg);
 
     return cfg;
 }

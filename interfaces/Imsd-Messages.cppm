@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // SPDX-FileCopyrightText: Copyright (C) 2026 Catcrafts®
 
-// lint-disable-file fixed-width-types
 /*
 Imsd:Messages — the SIP request/response text the engine puts on the wire.
 
@@ -598,7 +597,7 @@ export namespace imsd::msg {
         l.push_back(std::format("Content-Length: {}", rp.size()));
         l.push_back("");
         std::string out = detail::Join(l);
-        out.append(reinterpret_cast<const char*>(rp.data()), rp.size());   // lint-disable-line no-char-pointer
+        out.append(reinterpret_cast<const char*>(rp.data()), rp.size());
         return out;
     }
 }

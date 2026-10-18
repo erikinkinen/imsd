@@ -40,15 +40,26 @@ namespace imsd::sip {
         return s;
     }
 
-    // Iterate \n-separated lines (any trailing CR stays on the line and is
-    // stripped by Trim when a value is extracted).
+    // Iterate the \n-separated lines of the header section (any trailing CR
+    // stays on the line and is stripped by Trim when a value is extracted).
+    // The first empty line after a line of text ends the headers (RFC 3261
+    // 7): a body line that spells a header name — a text someone typed, or
+    // UCS-2 bytes that happen to — is never read as one. Empty lines before
+    // the first line of text (a keepalive's CRLFs ahead of a message) are
+    // skipped.
     template <typename F>
     void ForEachLine(std::string_view msg, F&& f) {
         std::size_t pos = 0;
+        bool started = false;
         while (pos <= msg.size()) {
             std::size_t nl = msg.find('\n', pos);
             std::string_view line = msg.substr(pos, nl == std::string_view::npos ? std::string_view::npos : nl - pos);
-            if (!f(line)) return;
+            const bool blank = line.empty() || line == "\r";
+            if (blank && started) return;
+            if (!blank) {
+                started = true;
+                if (!f(line)) return;
+            }
             if (nl == std::string_view::npos) return;
             pos = nl + 1;
         }

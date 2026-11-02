@@ -1309,7 +1309,8 @@ export namespace imsd::engine {
 
     // A received message as the daemon keeps it until an app takes it
     // (`List`/`Delete` on the Messaging interface, §8.4): its id, when it
-    // arrived (epoch seconds) and the message. One record per file,
+    // arrived (epoch seconds), the message and the subscriber it arrived
+    // for. One record per file,
     // key=value lines; the sender, the text, the data and the PDU as hex
     // (a sender or a text may hold any character). Absent keys read as
     // their defaults; a record without an id, or with a number or hex
@@ -1318,6 +1319,7 @@ export namespace imsd::engine {
         std::string id;
         std::int64_t receivedAt = 0;
         SmsReceived sms;
+        std::string to;   // the own number the daemon held at receipt (from a tel: P-Associated-URI); "" while it held none
     };
 
     std::string FormatStoredSms(const StoredSms& r) {
@@ -1325,6 +1327,7 @@ export namespace imsd::engine {
         std::string out;
         out += std::format("id={}\n", r.id);
         out += std::format("received={}\n", r.receivedAt);
+        if (!r.to.empty()) out += std::format("to={}\n", r.to);
         out += std::format("from={}\n", hex(r.sms.from));
         out += std::format("sc={}\n", r.sms.sc);
         out += std::format("timestamp={}\n", r.sms.scts);
@@ -1377,6 +1380,7 @@ export namespace imsd::engine {
             std::string_view v = line.substr(eq + 1);
             if (k == "id") r.id = std::string(v);
             else if (k == "received") r.receivedAt = intOf(v);
+            else if (k == "to") r.to = std::string(v);
             else if (k == "from") r.sms.from = stringOf(v);
             else if (k == "sc") r.sms.sc = std::string(v);
             else if (k == "timestamp") r.sms.scts = std::string(v);

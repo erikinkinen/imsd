@@ -1674,6 +1674,7 @@ int main() {
             r.id = "ims-sms-in-1792186043-7";
             r.receivedAt = 1792186043;
             r.to = "tel:+31612345678";
+            r.simOperator = "20408";
             r.sms.from = "KPN Service=\n\"x\"";
             r.sms.text = "Grüße ❤\nline two=three";
             r.sms.scts = "2026-10-16T22:50:00+02:00";
@@ -1688,11 +1689,11 @@ int main() {
             r.sms.data = {0xDE, 0xAD};
             r.sms.tpdu = {0x04, 0x0B, 0x91};
             const std::string text = FormatStoredSms(r);
-            Check(text.starts_with("id=ims-sms-in-1792186043-7\nreceived=1792186043\nto=tel:+31612345678\nfrom=") && text.contains("\nport-dst=2948\nport-src=9200\n") && text.ends_with("\npdu=040b91\n") && !text.contains("Grüße"), "store: the record's shape, the text as hex");
+            Check(text.starts_with("id=ims-sms-in-1792186043-7\nreceived=1792186043\nto=tel:+31612345678\noperator=20408\nfrom=") && text.contains("\nport-dst=2948\nport-src=9200\n") && text.ends_with("\npdu=040b91\n") && !text.contains("Grüße"), "store: the record's shape, the text as hex");
             auto back = ParseStoredSms(text);
-            Check(back && back->id == r.id && back->receivedAt == r.receivedAt && back->to == r.to && back->sms.from == r.sms.from && back->sms.text == r.sms.text && back->sms.scts == r.sms.scts && back->sms.sc == r.sms.sc && back->sms.msgClass == 0 && back->sms.pid == 0x40 && back->sms.dcs == 0x08 && back->sms.segments == 2 && back->sms.messageWaiting && back->sms.portDst == 2948 && back->sms.portSrc == 9200 && back->sms.data == r.sms.data && back->sms.tpdu == r.sms.tpdu, "store: a full record round-trips");
+            Check(back && back->id == r.id && back->receivedAt == r.receivedAt && back->to == r.to && back->simOperator == r.simOperator && back->sms.from == r.sms.from && back->sms.text == r.sms.text && back->sms.scts == r.sms.scts && back->sms.sc == r.sms.sc && back->sms.msgClass == 0 && back->sms.pid == 0x40 && back->sms.dcs == 0x08 && back->sms.segments == 2 && back->sms.messageWaiting && back->sms.portDst == 2948 && back->sms.portSrc == 9200 && back->sms.data == r.sms.data && back->sms.tpdu == r.sms.tpdu, "store: a full record round-trips");
             auto minimal = ParseStoredSms("id=x\n");
-            Check(minimal && minimal->id == "x" && minimal->receivedAt == 0 && minimal->to.empty() && !minimal->sms.msgClass && !minimal->sms.portDst && minimal->sms.segments == 1 && minimal->sms.text.empty(), "store: absent keys read as defaults");
+            Check(minimal && minimal->id == "x" && minimal->receivedAt == 0 && minimal->to.empty() && minimal->simOperator.empty() && !minimal->sms.msgClass && !minimal->sms.portDst && minimal->sms.segments == 1 && minimal->sms.text.empty(), "store: absent keys read as defaults");
             Check(!ParseStoredSms("received=5\nfrom=00\n"), "store: no id, no record");
             Check(!ParseStoredSms("id=x\ntext=zz\n"), "store: a malformed hex value, no record");
             Check(!ParseStoredSms("id=x\nreceived=soon\n"), "store: a malformed number, no record");

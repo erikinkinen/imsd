@@ -162,7 +162,8 @@ that asked for one `SameRecipient`
 and `StatusReportBook`, all with tests. The received-message store (§7.9)
 keeps in the shell, among others, the `link(2)` publish and its retry with the next id,
 the sweep of `.tmp` files at the engine's start, `Delete`'s id check and its
-answers by the removal's outcome, `List`'s skip of a file that is no record and the delivery
+answers by the removal's outcome, `List`'s skip of a file that is no record, its `IOError`
+for a store it could not read, the count the `stored` line loses for one, and the delivery
 report a store failure leaves unchanged; the record codec and `List`'s
 order are the core's, with tests.
 
@@ -692,6 +693,25 @@ Rules:
   `IOError` for a record in a store directory
   made unwritable, the record still listed; the removal once it was
   writable; `FileNotFound` for an id with no record.
+  A store that cannot be read ran there too (2026-11-20 to 2026-11-22, the fp6 journal's
+  `2026-11-20-issues-2-5` capture, `list-io`): `List` answered `IOError`
+  with `Permission denied` for a store directory of mode 000, for one of
+  mode 400 (its names read, its first record's `stat` refused) and for a
+  record of mode 000, and with `Not a directory` for a file where the
+  directory should be; it answered an empty list with no store directory,
+  and the two records beside a file that is no record, a directory and a
+  dangling symbolic link named like records; a start with the directory
+  at mode 000 wrote the sweep's `cannot read` line and the daemon
+  answered afterwards. On the dev phone (2026-11-22, the
+  same capture, `phone-form6`, `checks.log`, the binary of 1.2.1)
+  `List` answered an empty list with the store directory
+  moved away and `IOError` with `Not a directory` with a file in its
+  place, with the journal's `cannot read` line for each of the two calls
+  it refused. Not reached by any bench: a directory or a file
+  whose read fails part-way, a file removed between the directory's read
+  and its own, a process out of descriptors, and the `stored` line
+  without its count, which takes a text received, and dev mode receives
+  none.
   Reached from 2026-10-18 02:17 (`smsc-override-2026-10-18-0217`): the
   `SMSC=` override — `SMSC=+31653131313` gives `service centre +31653131313
   (SMSC=)` and a `Send` through it reaches `sent`; `SMSC=abc` gives
@@ -1613,7 +1633,13 @@ Lines the operator (and the scripts) look for, all prefixed `imsd: `:
   temporary file(s) removed` (at the engine's start); `sms <id>: NOT
   stored — <why>; the bus signal is its only delivery`; `sms <id>: deleted
   from the store`; `sms <id>: not deleted from the store: <reason>`; `sms
-  store: <path> is no record; skipped`.
+  store: <path> is no record; skipped`; `sms store: cannot read <path>:
+  <reason>` — the first thing a scan of the store cannot read, for
+  another reason than that nothing is there: the store directory, opened
+  or read to its end, at any scan; a `.tmp` name's `stat` at the engine's
+  start (the sweep); a `.msg` name's `stat`, `open` or `read` at a `List`
+  (which answers `IOError`, §8.4) and at the count for the `stored` line,
+  which is then `sms <id>: stored` alone.
 - `idle: no SIM — nothing to do; systemctl start imsd when that changes`
   (or `idle: no ims PDN from the network — …` from `IMSD_IDLE`; `idle: no
   P-CSCF — none configured (PCSCF=), none discovered (see the ims-pdn-up
@@ -1721,7 +1747,17 @@ do that answers without state.
   record's second name — is removed when the engine next starts (`sms store: N stale
   temporary file(s) removed`; a start that exits before the engine runs
   leaves it, and one the sweep cannot unlink stays unreported); `Delete`
-  leaves `.tmp` names alone. `received` is that wall clock: before a boot's first time
+  leaves `.tmp` names alone. A store that cannot be read — its directory,
+  or the file of a `.msg` or a `.tmp` name in it — is logged (`sms
+  store: cannot read …`) by the scan that meets it and ends no process:
+  the start's sweep lets the daemon start, the `stored` line goes
+  without its count, and `List` answers `IOError` (§8.4), never a shorter
+  list — every `List` while the fault lasts, the readable records beside
+  an unreadable one with it: the line names the path. No fault, and passed over without a line: a store directory that
+  does not exist, which holds nothing, and a name behind which stat(2)
+  finds no regular file — a directory — or nothing (`ENOENT`: a dangling
+  link, a file removed since the directory was read). A file that reads and is no record is
+  skipped with its line, the rest listed. `received` is that wall clock: before a boot's first time
   sync it reads 1970, and `List`'s oldest-first order follows it, so an
   app that cares orders by the SC's `timestamp`. A store failure is logged,
   the signal still goes out, and the delivery report stays an RP-ACK —
@@ -2002,7 +2038,7 @@ when it does not know it.
 | `Send(number, text, options)` | `ssa{sv} → s` (the message's id, `ims-sms-<run>-<start>-<N>`: this run's token — eight hex digits drawn at the daemon's start —, its start second and a counter; a later run gives the same id only if it draws the same token and starts in the same second, and a received id (`ims-sms-in-<run>-<epoch>-<N>`) only with the same token, arrival second and counter; a client keys `StateChanged` by id); options: `status-report` (b). `org.freedesktop.DBus.Error.NotSupported` while `SMS_OVER_IMS` is off |
 | `GetStatus()` | `→ a{sv}`: `enabled` (b, the daemon's configuration — answered before the first registration too), `smsc` (s, the service centre as of the daemon's last status snapshot, the one the frozen `GetStatus` answers from — so empty before a run's first, and when none is known), `ppi` (s, the own number in that snapshot — the frozen interface's `ppi`, made valid UTF-8 as `to` is, so a consumer needs no second call — empty while the snapshot holds none), `operator` (s, the SIM's operator id — MCC then MNC, as ModemManager gives it, and never the IMSI — empty until the first status after the SIM is read), `registered` (b), `subscribers` (u). No count of the store: `GetStatus` is the open read, and a count would tell any local account when a text arrived; `List`'s length is behind the gate |
 | `Subscribe()` | `→` nothing: the caller's connection receives the two signals below from now on, until it closes. It succeeds while SMS over IP is off too (only `Send` is refused then); a consumer reads `enabled` for that state |
-| `List()` | `→ a(sa{sv})`: the stored messages it can read, by the arrival second on the phone's wall clock, then within a run the sequence number — oldest first on a synced clock (a 1970 second before the first time sync sorts first; the SC's `timestamp` is the chronology, §7.9) — each the id and the same dictionary `Received` carries (its `received` the arrival time) |
+| `List()` | `→ a(sa{sv})`: the stored messages, by the arrival second on the phone's wall clock, then within a run the sequence number — oldest first on a synced clock (a 1970 second before the first time sync sorts first; the SC's `timestamp` is the chronology, §7.9) — each the id and the same dictionary `Received` carries (its `received` the arrival time); a file in the store that reads and is no record is left out, as is a name behind which stat(2) finds no regular file or nothing (`ENOENT`), and a store directory that does not exist is an empty list. `org.freedesktop.DBus.Error.IOError`, with the system's reason, when the store directory or a record's file could not be read: no list comes then, and none while the fault lasts, so a consumer asks again later and takes no message for deleted |
 | `Delete(id)` | `s`: removes a stored message; `org.freedesktop.DBus.Error.InvalidArgs` for an empty string, one over 64 bytes or one with a character other than an ASCII letter, an ASCII digit or `-`; `org.freedesktop.DBus.Error.FileNotFound` for any other string when the removal found no file; `org.freedesktop.DBus.Error.IOError`, with the system's reason, when the removal failed — a record that is there is kept |
 | `Received` | `s a{sv}` — unicast to each subscriber (id `ims-sms-in-<run>-<epoch>-<N>`; `from` s, `text` s, `timestamp` s (the SC's, with its offset: `2026-10-16T22:50:00+02:00`), `received` x (epoch), `sc` s, `to` s when the daemon held an own number at receipt (the first tel: P-Associated-URI of this run's latest answer to a fresh registration, a resume or a reconnect that carried one — a periodic refresh's answer is not read for it — and, until the first such, the state file's once a resume attempt has taken it up): the subscriber the text arrived for, which a later SIM's status cannot tell, `operator` s when the SIM's operator id was known at receipt: the subscription's country and operator, by which a consumer reads a sender in national form or a short code, `class` i (-1: none), `pid` y, `dcs` y, `segments` i, `message-waiting` b, `port-dst`/`port-src` u when the header addresses a port, `data` ay for 8-bit data, `pdu` ay — the SMS-DELIVER as received; of a concatenated message, the segment that completed the set, the last to arrive) |
 | `StateChanged` | `s s s` — unicast to each subscriber, and the submission's `sent` / `failed` also to the connection that called `Send` (id, state, reason): `sent` / `failed` for the submission, `delivered` / `delivery-pending` / `delivery-failed` from a status report — each speaks for the whole message, never for one segment, and `delivery-pending` can come more than once; `delivered` only when every segment's report is in the completed class (§7.9; the reason carries the SC's status word). The words of one message come in this order: the submission's first — `sent`, or `failed`, after which nothing follows — and a status report's only after `sent` (a report the SC sends while a later segment is still on its way is held until the submission ends; a submission whose every segment the SC reported delivered before its last submit report came ends as `sent` then `delivered`), so a consumer applies each word as it comes. Every string of the two signals is valid UTF-8: a `failed` reason can hold the network's text (a refused final's, `RefusalSummary`), so the emission makes it valid — bytes that are not UTF-8 become U+FFFD, and a NUL byte ends the string (the `Received` strings are the codecs' own; `to` is made valid the same way, and `operator` is digits) |

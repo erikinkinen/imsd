@@ -291,7 +291,9 @@ What the suites pin:
 - `Sip` — the text layer's edge cases (empty header values, line anchoring,
   keepalive discards, a header read that stops at the first empty line — a
   body line spelling a header name picks nothing, leading empty lines are
-  skipped), the twelve compact forms (each through `Header`, in lower and
+  skipped), the Content-Length the two framers read (zeros before its
+  number no part of it; a number past any that fits not read as zero; a
+  value that begins with no digit read as none), the twelve compact forms (each through `Header`, in lower and
   in upper case, and through `Headers`; no other letter taken for a
   header name the suite lists; `l:` through the framer and
   `DatagramMessage`), `ViaResponsePort`'s reading of a Via row — `rport` by its name (in

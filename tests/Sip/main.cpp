@@ -2,9 +2,13 @@
 // SPDX-FileCopyrightText: Copyright (C) 2026 Catcrafts®
 
 // Imsd:Sip unit tests — header access, status-line parsing, granted-expires
-// extraction, caller-identity extraction, and the TCP frame buffer (split
-// delivery, keepalive pongs, pipelined messages). These pin the module's
-// edge-case behavior; see the module header before "fixing" one.
+// extraction, caller-identity extraction, the port a Via names for the
+// response (ViaResponsePort), the two framers — the TCP frame buffer (split
+// delivery, keepalive pongs, pipelined messages) and a datagram's
+// (DatagramMessage) —, a refused final's Retry-After and summary (RetryAfter,
+// RefusalSummary), transaction matching (ResponseOf), our binding in a
+// reg-event document (RegInfoContactState), and HeaderUri and Body. These pin
+// the module's edge-case behavior; see the module header before "fixing" one.
 import std;
 import Imsd;
 
@@ -257,8 +261,8 @@ int main() {
         auto contact = [](std::string_view id, std::string_view state, std::string_view extra, std::string_view user) {
             return std::format(
                 "\t\t<contact id=\"{}\" state=\"{}\"{}>\n"
-                "\t\t\t<uri>sip:{}@[2a03:db8::1]:45062</uri>\n"
-                "\t\t\t<unknown-param name=\"+sip.instance\">&quot;&lt;urn:gsma:imei:35901961-000000-0&gt;&quot; </unknown-param>\n"
+                "\t\t\t<uri>sip:{}@[2001:db8::1]:45062</uri>\n"
+                "\t\t\t<unknown-param name=\"+sip.instance\">&quot;&lt;urn:gsma:imei:35999999-000000-1&gt;&quot; </unknown-param>\n"
                 "\t\t</contact>\n", id, state, extra, user);
         };
         auto reginfo = [](std::string_view contacts) {

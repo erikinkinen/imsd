@@ -242,8 +242,7 @@ releases. This is the flow CI runs (§9.4).
 `crafter-build test` runs the nine suites. Each suite
 is a plain `main()` with a `Check(bool, message)` counter: failures print
 `FAIL: …`, success prints `<Suite>: all tests passed`, and the exit status is
-the failure count for six suites — non-zero short of a multiple of 256 — and
-1 for `Engine`, `Sip` and `Sms`. `crafter-build test` ending in `9 passed`, on every
+1 after any failure. `crafter-build test` ending in `9 passed`, on every
 commit of a range (§11), is the project's definition of green.
 
 What the suites pin:

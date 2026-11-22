@@ -137,5 +137,5 @@ int main() {
     }
 
     if (Failures == 0) std::println("Util: all tests passed");
-    return Failures;
+    return Failures != 0;   // not the count: `crafter-build test` takes an exit status of 77 for a skipped suite, and an exit status keeps 8 bits
 }

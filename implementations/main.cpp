@@ -810,10 +810,12 @@ void PersistState(const RegState& r, const std::string& route, const std::string
     }
 }
 
-// Raw dump of a received message for offline diffing against the stock-modem
-// oracle (rung-5b registration-parity work). One file per message kind,
-// overwritten on every registration cycle. The dumps carry the subscriber's
-// IMSI/MSISDN and addresses, so they are opt-in (DUMP_SIP=1) and mode 0600.
+// A dump of a SIP message for offline reading (the README's DUMP_SIP row
+// lists the dumps): one imsd received, as its framer hands it on — bytes
+// past its body gone, its folded header lines joined — or one of its own,
+// dumped before the send is tried. One file per kind, overwritten by the
+// next dump of its kind. The dumps carry the subscriber's IMSI/MSISDN and
+// addresses, so they are opt-in (DUMP_SIP=1) and mode 0600.
 void DumpRaw(std::string_view name, std::string_view msg) {
     if (EnvOr("DUMP_SIP", "0") != "1") return;
     std::string path = std::format("{}/{}", EnvOr("DUMP_DIR", StateDir()), name);

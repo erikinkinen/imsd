@@ -41,7 +41,8 @@
 // unusable TPDU acknowledged with an RP-ERROR, a body that is no RP
 // message, a page-mode text 200'd and logged, a short message while SMS
 // over IP is off refused with 480, a delivered MESSAGE and a final whose
-// header names come in compact form), and the store's record codec
+// header names come in compact form, a delivered MESSAGE whose
+// Content-Type came folded), and the store's record codec
 // (FormatStoredSms/ParseStoredSms: a full record round trip, defaults
 // for absent keys, a value that does not parse or a missing id refused) and order
 // (StoredSmsBefore: the arrival second, then within a run the sequence
@@ -1556,6 +1557,20 @@ int main() {
             auto ro = OnSmsMessage(c, rng, other, re, nullptr, 51.0);
             const auto* repo = findSms(ro.actions, SmsAction::Type::SendClient);
             Check(repo && repo->text.starts_with("MESSAGE sip:ipsmgw@ims.mnc001.mcc001.3gppnetwork.org SIP/2.0\r\n"), "inbound: with a From that names another, the report still goes to the P-Asserted-Identity");
+        }
+        // the same delivery with its Content-Type folded onto a second line (RFC 3261 7.3.1), as a framer hands it on
+        {
+            const std::string longForm = inbound("011107911356131313F3001E040B911346610089F60000208062917314080CC8F71D14969741F977FD07");
+            std::string folded = longForm;
+            folded.replace(folded.find("Content-Type: "), 14, "Content-Type:\r\n\t");
+            const auto framed = imsd::sip::DatagramMessage(folded);
+            Check(folded.contains("\r\nContent-Type:\r\n\tapplication/vnd.3gpp.sms\r\n") && framed == longForm, "folded MESSAGE: the datagram framer hands the long form's message on");
+            imsd::util::Rng rng(80), rngLong(80);
+            Reassembler re, reLong;
+            auto r = OnSmsMessage(c, rng, framed.value_or(""), re, nullptr, 50.0);
+            auto want = OnSmsMessage(c, rngLong, longForm, reLong, nullptr, 50.0);
+            const auto* rec = findSms(r.actions, SmsAction::Type::Received);
+            Check(rec && rec->received.text == "How are you?" && r.response == want.response && hasSms(r.actions, SmsAction::Type::SendClient), "folded MESSAGE: taken for a short message, answered and reported on as its long form");
         }
         // the same delivery with its header names in compact form (RFC 3261 7.3.3): `c:` is the content type, `i:` the Call-ID, `v:` the Via
         {

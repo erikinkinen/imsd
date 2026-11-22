@@ -6,12 +6,12 @@
 // caller-identity extraction, the port a Via names for the response
 // (ViaResponsePort), the two framers — the TCP frame buffer (split delivery,
 // keepalive pongs, pipelined messages) and a datagram's (DatagramMessage),
-// with the Content-Length they read —, a request whose datagram ends before
-// its body does (CutShortRequest), a refused final's Retry-After and summary
-// (RetryAfter, RefusalSummary), transaction matching (ResponseOf), our
-// binding in a reg-event document (RegInfoContactState), and HeaderUri and
-// Body. These pin the module's edge-case behavior; see the module header
-// before "fixing" one.
+// with the Content-Length they read and the unfolding of a folded header
+// section (Unfolded) —, a request whose datagram ends before its body does
+// (CutShortRequest), a refused final's Retry-After and summary (RetryAfter,
+// RefusalSummary), transaction matching (ResponseOf), our binding in a
+// reg-event document (RegInfoContactState), and HeaderUri and Body. These pin
+// the module's edge-case behavior; see the module header before "fixing" one.
 import std;
 import Imsd;
 
@@ -290,6 +290,8 @@ int main() {
         // a row that holds a list (RFC 3261 7.3.1): the top value alone speaks
         const std::string next = "SIP/2.0/UDP [2001:db8::9]:5060";
         Check(ViaResponsePort(row(top + ";branch=z9hG4bKp, " + next + ";branch=z9hG4bKs;rport=5060")) == 6000, "a list on one line: the top value's port, a later value's rport not counted");
+        auto folded = DatagramMessage(row(top + ";branch=z9hG4bKp,\r\n " + next + ";branch=z9hG4bKs;rport=5060"));
+        Check(folded && ViaResponsePort(*folded) == 6000, "the same list folded after its comma, as the datagram framer hands it on");
         Check(!ViaResponsePort(row(top + ";rport;branch=z9hG4bKp, " + next + ";branch=z9hG4bKs")).has_value(), "the top value's own rport counts");
         Check(!ViaResponsePort(row(top + ";branch=z9hG4bKp;rport, " + next + ";branch=z9hG4bKs")).has_value(), "also where it stands last before the comma");
         Check(ViaResponsePort(row(top + ", " + next + ";branch=z9hG4bKs")) == 6000, "a top value without parameters: its own port, not the next value's");
@@ -352,6 +354,55 @@ int main() {
             const bool truncated = !DatagramMessage(req + std::string(tail), &why).has_value() && why.contains("truncated");
             Check(CutShortRequest(req + std::string(tail)).has_value() == truncated, std::format("a MESSAGE's header section comes exactly where DatagramMessage calls its datagram truncated ({:?})", tail));
         }
+    }
+
+    // ---- Unfolded, and the framers that use it (RFC 3261 7.3.1: a line begun with a space or a tab goes on with the line before it)
+    {
+        Check(Unfolded("Subject: I know you're there,\r\n         pick up the phone\r\n         and talk to me!") == "Subject: I know you're there, pick up the phone and talk to me!", "7.3.1's own example: each line break and the white space after it are one space");
+        Check(Unfolded("A: 1\r\n\t2") == "A: 1 2" && Unfolded("A: 1\r\n \t 2") == "A: 1 2", "a tab begins a continuation as a space does, and a run of them is one space");
+        Check(Unfolded("A:\r\n 1") == "A: 1", "a value that begins on the next line");
+        Check(Unfolded("A: 1  \r\n 2") == "A: 1   2", "white space before the line break is kept");
+        Check(Unfolded("A: 1\n 2") == "A: 1 2", "a bare LF folds as a CRLF does");
+        Check(Unfolded("A: 1\r\nB: 2\r\n") == "A: 1\r\nB: 2\r\n", "a line break that no white space follows is kept");
+        Check(Unfolded("A: 1\r\n") == "A: 1\r\n" && Unfolded("A: 1\n") == "A: 1\n" && Unfolded("\n") == "\n" && Unfolded("").empty(), "a line break that ends the text is kept");
+        Check(Unfolded("A: 1\r\n \r\n 2") == "A: 1  2", "a continuation line of white space alone");
+        Check(Unfolded("A: 1\r 2") == "A: 1\r 2", "a CR alone is no line break");
+        Check(Unfolded("A: 1\r\n ") == "A: 1 " && Unfolded("A: 1\r\n \t") == "A: 1 ", "white space after a line break that ends the text is that one space");
+        Check(Unfolded("\n 1") == " 1" && Unfolded("\r\n\t1") == " 1", "a text that begins with a fold");
+        // a 401 whose WWW-Authenticate goes over four lines, its nonce on the second
+        const std::string folded401 =
+            "SIP/2.0 401 Unauthorized\r\n"
+            "Call-ID: f1@host\r\n"
+            "CSeq: 1\r\n REGISTER\r\n"
+            "WWW-Authenticate: Digest realm=\"ims.example\",\r\n"
+            "   nonce=\"bm9uY2U=\",\r\n"
+            "   algorithm=AKAv1-MD5,\r\n"
+            "   qop=\"auth\"\r\n"
+            "Content-Length:\r\n"
+            "\t5\r\n\r\n";
+        const std::string body = "a\r\n b";   // a body line that begins with a space is no fold
+        const std::string unfolded401 =
+            "SIP/2.0 401 Unauthorized\r\n"
+            "Call-ID: f1@host\r\n"
+            "CSeq: 1 REGISTER\r\n"
+            "WWW-Authenticate: Digest realm=\"ims.example\", nonce=\"bm9uY2U=\", algorithm=AKAv1-MD5, qop=\"auth\"\r\n"
+            "Content-Length: 5\r\n\r\n";
+        FrameBuffer fb;
+        fb.Append(folded401 + body + Resp200);
+        auto m = fb.TryExtract();
+        Check(m == unfolded401 + body, "the stream framer hands a message out with its header section unfolded and its body as it came");
+        Check(m && Header(*m, "WWW-Authenticate") == "Digest realm=\"ims.example\", nonce=\"bm9uY2U=\", algorithm=AKAv1-MD5, qop=\"auth\"", "a folded WWW-Authenticate is read whole");
+        Check(m && ResponseOf(*m, "f1@host", "1 REGISTER"), "a CSeq folded between its number and its method is the transaction's");
+        Check(fb.TryExtract() == Resp200 && !fb.TryExtract().has_value(), "a folded Content-Length frames the body: the next message starts after it");
+        fb.Append(folded401 + body.substr(0, 3));
+        Check(!fb.TryExtract().has_value(), "a body shorter than a folded Content-Length says is waited for");
+        fb.Append(body.substr(3));
+        Check(fb.TryExtract() == unfolded401 + body, "and taken once it is whole");
+        std::string why;
+        Check(DatagramMessage(folded401 + body + "JUNK", &why) == unfolded401 + body && why.empty(), "the datagram framer does the same, and cuts at a folded Content-Length");
+        Check(!DatagramMessage(folded401 + "a\r\n ", &why).has_value() && why.contains("truncated"), "a datagram shorter than its folded Content-Length: discarded, problem set");
+        Check(DatagramMessage("SIP/2.0 200 OK\r\nCall-ID:\r\n a\r\n\r\nv=0\r\n b") == "SIP/2.0 200 OK\r\nCall-ID: a\r\n\r\nv=0\r\n b", "no Content-Length: the header section unfolded, the rest of the datagram the body as it came");
+        Check(CutShortRequest("MESSAGE sip:a@example.net SIP/2.0\r\nVia: SIP/2.0/UDP\r\n [2001:db8::2]:6000\r\nContent-Length:\r\n\t9\r\n\r\nhello") == "MESSAGE sip:a@example.net SIP/2.0\r\nVia: SIP/2.0/UDP [2001:db8::2]:6000\r\nContent-Length: 9\r\n\r\n", "a request cut short of a folded Content-Length: its header section unfolded, for the 400");
     }
 
     // ---- RetryAfter / RefusalSummary (what a refused final is logged as)

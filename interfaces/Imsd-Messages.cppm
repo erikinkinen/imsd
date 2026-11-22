@@ -542,6 +542,19 @@ export namespace imsd::msg {
         return std::format("{}\r\n", detail::Join(l));
     }
 
+    // The 400 to a request whose datagram ended before its body did (RFC
+    // 3261 18.3), from the request's header section
+    // (imsd::sip::CutShortRequest), as BuildResponse makes a final. imsd
+    // keeps nothing of such a request, so the To tag is made from the
+    // request itself, "in a manner that will generate the same tag for the
+    // same request consistently" (8.2.7), and from `secret`, which the
+    // caller draws once for the run: the randomness 19.3 asks of a tag. It
+    // is the first sixteen hex digits of the MD5 of the secret and that
+    // header section.
+    std::string BuildBadRequest(std::string_view head, std::string_view secret) {
+        return BuildResponse({}, head, 400, "Bad Request", imsd::util::Md5::HexDigest(std::format("{}{}", secret, head)).substr(0, 16));
+    }
+
     // A 200 OK for an inbound request: echo Via/From/To/Call-ID/CSeq in order,
     // then either an SDP answer (with our Contact) or an empty body.
     // `extra` appends headers (Session-Expires echo for refreshes...).

@@ -490,4 +490,35 @@ export namespace imsd::sip {
         }
         return std::string(d);
     }
+
+    // RFC 3261 18.3 of a datagram that ends before its message's body does:
+    // "If the message is a response, it MUST be discarded. If the message
+    // is a request, the element SHOULD generate a 400 (Bad Request)
+    // response." The header section of such a request, with the empty line
+    // that ends it and no body — what the 400 is built from — or nullopt
+    // for every other datagram: one whose body is all there, by its
+    // Content-Length or for want of one; one without an end of headers;
+    // one whose first line is no request's; an ACK or a CANCEL. A request's
+    // first line ends with the SIP version (7.1: "Request-Line = Method SP
+    // Request-URI SP SIP-Version CRLF") and a status line begins with it
+    // (7.2), in whatever letter case ("The SIP-Version string is
+    // case-insensitive"): a response is none, and neither are bytes that
+    // are no SIP. imsd keeps nothing of a request it answers so, and of an
+    // element that keeps nothing 8.2.7 says: "A stateless UAS MUST ignore
+    // ACK requests." "A stateless UAS MUST ignore CANCEL requests."
+    std::optional<std::string> CutShortRequest(std::string_view d) {
+        const std::size_t start = d.find_first_not_of("\r\n");
+        if (start == std::string_view::npos) return std::nullopt;
+        d.remove_prefix(start);
+        const std::size_t idx = d.find("\r\n\r\n");
+        if (idx == std::string_view::npos) return std::nullopt;
+        const std::string_view head = d.substr(0, idx);
+        const auto length = Header(head, "Content-Length").and_then(LengthOf);
+        if (!length || *length <= d.size() - (idx + 4)) return std::nullopt;
+        const std::string_view line = head.substr(0, head.find("\r\n"));
+        const std::string_view last = line.substr(line.rfind(' ') + 1);   // of a line without a space, the line
+        if (last.size() != 7 || !IEqualsPrefix(last, "SIP/2.0") || IEqualsPrefix(line, "SIP/")) return std::nullopt;
+        if (line.starts_with("ACK ") || line.starts_with("CANCEL ")) return std::nullopt;
+        return std::string(head) + "\r\n\r\n";
+    }
 }

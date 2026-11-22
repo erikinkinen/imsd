@@ -370,6 +370,14 @@ struct RefusedError : std::runtime_error {
 // 1280-byte MTU (40 IPv6 + 8 ESP + 16 IV + 8 UDP + padding + 12 ICV).
 constexpr std::size_t UdpSinglePacketBudget = 1190;
 
+// The secret in the To tag of a 400 to a request cut short
+// (imsd::msg::BuildBadRequest): drawn at the first such request, the same
+// until imsd stops.
+const std::string& BadRequestSecret() {
+    static const std::string secret = imsd::util::Rng().Token(16);
+    return secret;
+}
+
 class SipFlow {
 public:
     // TCP: connect up to `tries` times (12-s timeout each, 10 s apart). An
@@ -527,9 +535,17 @@ public:
                     alive_ = false; return std::nullopt;
                 }
                 if (n == 0) continue;
+                const std::string_view d(buf, static_cast<std::size_t>(n));
                 std::string why;
-                if (auto m = imsd::sip::DatagramMessage(std::string_view(buf, static_cast<std::size_t>(n)), &why)) return m;
-                if (!why.empty()) Log(std::format("UDP: {} — ignored", why));
+                if (auto m = imsd::sip::DatagramMessage(d, &why)) return m;
+                if (!why.empty()) {
+                    // A request cut short of its Content-Length is answered 400
+                    // (RFC 3261 18.3; CutShortRequest says which); whatever else
+                    // DatagramMessage refuses is ignored.
+                    const auto head = imsd::sip::CutShortRequest(d);
+                    Log(std::format("UDP: {} — {}", why, head ? "answered 400" : "ignored"));
+                    if (head && !Send(imsd::msg::BuildBadRequest(*head, BadRequestSecret()))) return std::nullopt;
+                }
                 continue;
             }
             // EOF/RST is not a timeout: mark the flow dead so the engine's

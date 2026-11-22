@@ -502,6 +502,36 @@ int main() {
            "Content-Length: 0\r\n\r\n", "a 488 for an inbound MESSAGE echoes every Via and tags To");
         const std::string tagged = "MESSAGE sip:me@ims SIP/2.0\r\nVia: SIP/2.0/UDP [2001:db8::105]:6000;branch=z9hG4bKnet2\r\nFrom: <sip:ipsmgw@ims>;tag=N2\r\nTo: <sip:me@ims>;tag=had\r\nCall-ID: in2@net\r\nCSeq: 1 MESSAGE\r\nContent-Length: 0\r\n\r\n";
         Check(BuildResponse(c, tagged, 200, "OK", "unused").contains("\r\nTo: <sip:me@ims>;tag=had\r\n"), "a To that already carries a tag is echoed as it is");
+        // the 400 to a request whose datagram ended before its body did (RFC 3261 18.3), built from what imsd::sip::CutShortRequest gives of it
+        {
+            std::string cut = inbound;
+            cut.replace(cut.find("Content-Length: 0"), 17, "Content-Length: 12");
+            const std::string head = imsd::sip::CutShortRequest(cut + "seven b").value_or("");
+            Check(!head.empty(), "an inbound MESSAGE with seven body bytes of twelve is a request cut short");
+            // the To tag below was made apart from imsd's MD5: Python's hashlib over the secret and the header section with its empty line, the first sixteen digits
+            const std::string_view secret = "run-secret-of-16";
+            Eq(BuildBadRequest(head, secret),
+               "SIP/2.0 400 Bad Request\r\n"
+               "Via: SIP/2.0/UDP [2001:db8::105]:6000;branch=z9hG4bKnet1\r\n"
+               "Via: SIP/2.0/UDP [2001:db8::77]:5060;branch=z9hG4bKgw0\r\n"
+               "From: <sip:ipsmgw@ims>;tag=N1\r\n"
+               "To: <sip:me@ims>;tag=d930d9cad06d5cba\r\n"
+               "Call-ID: in1@net\r\n"
+               "CSeq: 9 MESSAGE\r\n"
+               "Content-Length: 0\r\n\r\n", "its 400 echoes every Via and tags To with sixteen hex digits of the MD5 of the secret and the header section");
+            Eq(BuildBadRequest(imsd::sip::CutShortRequest(cut + "s").value_or(""), secret), BuildBadRequest(head, secret), "the same request cut short elsewhere draws the same 400, tag and all");
+            const auto toTag = [](std::string_view r) { const std::size_t at = r.find(";tag=", r.find("\r\nTo: ")); return r.substr(at, r.find("\r\n", at) - at); };
+            const std::string r1 = BuildBadRequest(head, secret);
+            std::string other = cut;
+            other.replace(other.find("in1@net"), 7, "in2@net");
+            const std::string r2 = BuildBadRequest(imsd::sip::CutShortRequest(other + "seven b").value_or(""), secret);
+            Check(r2.contains("\r\nCall-ID: in2@net\r\n") && toTag(r2).size() == 5 + 16 && toTag(r2) != toTag(r1), "another request draws another tag, of sixteen digits too");
+            const std::string r3 = BuildBadRequest(head, "another-secret-16");
+            Check(toTag(r3).size() == 5 + 16 && toTag(r3) != toTag(r1), "and the same request under another secret draws another tag");
+            std::string had = tagged;
+            had.replace(had.find("Content-Length: 0"), 17, "Content-Length: 12");
+            Check(BuildBadRequest(imsd::sip::CutShortRequest(had + "seven b").value_or(""), secret).contains("\r\nTo: <sip:me@ims>;tag=had\r\n"), "and the 400 echoes a To that already carries a tag as it is");
+        }
         // a request whose header names come in compact form (RFC 3261 7.3.3): the finals echo them under the long names
         const std::string compact =
             "MESSAGE sip:me@[2001:db8::db43]:45062 SIP/2.0\r\n"

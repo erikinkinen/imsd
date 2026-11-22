@@ -652,8 +652,11 @@ Rules:
   `SMSC='abc' is not a number` (`ForNumber` dials digits, `*` and `#` only;
   the bench's first run, on a build outside this history that dialled a, b
   and c, submitted with them and got an RP-ERROR back, RP cause 28).
-  No phone record shows `to` or `operator` in a `Received` or a `List`; the
-  store's round trip with each is in `tests/Engine`.
+  `to` and `operator` are in a `List` record from the dev phone (2026-11-20,
+  the fp6 journal's `2026-11-20-imsd-1.2.0-frozen-on-dev-phone` capture,
+  `checks.log`: a text sent to the own number over the bus, delivered
+  back and listed); no capture holds a `Received` with them; the store's
+  round trip with each is in `tests/Engine`.
 - `imsd-pcscf` ran on the dev phone (KPN) on 2026-10-11 against the live ims
   bearer: the `--mux 1 --profile 2 -v` sequence, a plain run, and `OutOfCall`
   on an unbound mux (the fp6 journal's `2026-10-11-pcscf-pco-probe` capture,

@@ -5,7 +5,8 @@
 // compared byte-for-byte against a reference message cross-generated from the
 // Python VoLTE stack with pinned tags/branches/SPIs; their variants and the other
 // builders against a message written here or by their lines (BuildInviteResponse
-// is not called). A divergence here is a wire-format change, i.e. a
+// by the lines of one 180 and by its answers to an INVITE in long and in
+// compact form). A divergence here is a wire-format change, i.e. a
 // registration or call that the commercial IMS core may reject; these are the
 // hardest pins in the project. Two deliberate post-parity divergences:
 // the REGISTER Contact carries +sip.instance and the MMTEL ICSI feature tag
@@ -501,6 +502,56 @@ int main() {
            "Content-Length: 0\r\n\r\n", "a 488 for an inbound MESSAGE echoes every Via and tags To");
         const std::string tagged = "MESSAGE sip:me@ims SIP/2.0\r\nVia: SIP/2.0/UDP [2001:db8::105]:6000;branch=z9hG4bKnet2\r\nFrom: <sip:ipsmgw@ims>;tag=N2\r\nTo: <sip:me@ims>;tag=had\r\nCall-ID: in2@net\r\nCSeq: 1 MESSAGE\r\nContent-Length: 0\r\n\r\n";
         Check(BuildResponse(c, tagged, 200, "OK", "unused").contains("\r\nTo: <sip:me@ims>;tag=had\r\n"), "a To that already carries a tag is echoed as it is");
+        // a request whose header names come in compact form (RFC 3261 7.3.3): the finals echo them under the long names
+        const std::string compact =
+            "MESSAGE sip:me@[2001:db8::db43]:45062 SIP/2.0\r\n"
+            "v: SIP/2.0/UDP [2001:db8::105]:6000;branch=z9hG4bKnet1\r\n"
+            "V: SIP/2.0/UDP [2001:db8::77]:5060;branch=z9hG4bKgw0\r\n"
+            "f: <sip:ipsmgw@ims>;tag=N1\r\n"
+            "t: <sip:me@ims>\r\n"
+            "i: in1@net\r\n"
+            "CSeq: 9 MESSAGE\r\n"
+            "l: 0\r\n\r\n";
+        Eq(BuildResponse(c, compact, 488, "Not Acceptable Here", "T488"), BuildResponse(c, inbound, 488, "Not Acceptable Here", "T488"), "a 488 for a MESSAGE in compact form is the one for its long form");
+        Eq(BuildResponse200(c, compact), BuildResponse200(c, inbound), "the hop-by-hop 200 for a request in compact form is the one for its long form");
+        Check(BuildResponse200(c, compact).contains("\r\nFrom: <sip:ipsmgw@ims>;tag=N1\r\nTo: <sip:me@ims>\r\nCall-ID: in1@net\r\nCSeq: 9 MESSAGE\r\n"), "with its `f:`, `t:` and `i:` under the long names");
+        // BuildInviteResponse reads the same names: an INVITE in compact form gets the responses of its long form
+        const std::string invite =
+            "INVITE sip:me@[2001:db8::db43]:45062 SIP/2.0\r\n"
+            "Via: SIP/2.0/TCP [2001:db8::105]:6000;branch=z9hG4bKnet3\r\n"
+            "Via: SIP/2.0/UDP [2001:db8::77]:5060;branch=z9hG4bKgw3\r\n"
+            "Record-Route: <sip:[2001:db8::105]:6000;lr>\r\n"
+            "From: <sip:caller@ims>;tag=N3\r\n"
+            "To: <sip:me@ims>\r\n"
+            "Call-ID: call3@net\r\n"
+            "CSeq: 1 INVITE\r\n"
+            "Content-Length: 0\r\n\r\n";
+        const std::string compactInvite =
+            "INVITE sip:me@[2001:db8::db43]:45062 SIP/2.0\r\n"
+            "v: SIP/2.0/TCP [2001:db8::105]:6000;branch=z9hG4bKnet3\r\n"
+            "V: SIP/2.0/UDP [2001:db8::77]:5060;branch=z9hG4bKgw3\r\n"
+            "Record-Route: <sip:[2001:db8::105]:6000;lr>\r\n"
+            "f: <sip:caller@ims>;tag=N3\r\n"
+            "t: <sip:me@ims>\r\n"
+            "i: call3@net\r\n"
+            "CSeq: 1 INVITE\r\n"
+            "l: 0\r\n\r\n";
+        const std::string ringing = BuildInviteResponse(c, invite, 180, "Ringing", "T180");
+        Eq(ringing,
+           "SIP/2.0 180 Ringing\r\n"
+           "Via: SIP/2.0/TCP [2001:db8::105]:6000;branch=z9hG4bKnet3\r\n"
+           "Via: SIP/2.0/UDP [2001:db8::77]:5060;branch=z9hG4bKgw3\r\n"
+           "Record-Route: <sip:[2001:db8::105]:6000;lr>\r\n"
+           "From: <sip:caller@ims>;tag=N3\r\n"
+           "To: <sip:me@ims>;tag=T180\r\n"
+           "Call-ID: call3@net\r\n"
+           "CSeq: 1 INVITE\r\n"
+           "Contact: <sip:001010123456789@[2001:db8::db43]:45062>\r\n"
+           "Allow: INVITE, ACK, BYE, CANCEL, OPTIONS, PRACK, UPDATE, MESSAGE, REFER\r\n"
+           "Content-Length: 0\r\n\r\n", "a 180 for an INVITE echoes every Via and the Record-Route, tags To and carries our Contact and Allow");
+        Eq(BuildInviteResponse(c, compactInvite, 180, "Ringing", "T180"), ringing, "a 180 for an INVITE in compact form is the one for its long form");
+        Eq(BuildInviteResponse(c, compactInvite, 486, "Busy Here", "T486"), BuildInviteResponse(c, invite, 486, "Busy Here", "T486"), "and so is a 486");
+        Check(BuildInviteResponse(c, invite, 486, "Busy Here", "T486").contains("\r\nTo: <sip:me@ims>;tag=T486\r\n") && !BuildInviteResponse(c, invite, 486, "Busy Here", "T486").contains("Record-Route"), "a 486 tags To and returns no Record-Route");
         {
             const std::string body = "hi\r\nVia: SIP/2.0/UDP 192.0.2.66;branch=z9hG4bKx";
             const std::string tail = "Content-Length: 0\r\n\r\n";

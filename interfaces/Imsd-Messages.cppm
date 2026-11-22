@@ -16,8 +16,8 @@ Covers: the unprotected + protected REGISTER and the refresh re-REGISTER
 an AMR-WB SDP offer and IMS MMTEL feature tags; the in-dialog PRACK/BYE and
 2xx/non-2xx ACK; CANCEL (reusing the INVITE branch); the 200 OK that echoes
 an inbound request's dialog headers; the finals of the inbound MESSAGE
-path, each `Via:` line echoed and the To tagged unless it holds `tag=`
-(RFC 3261 8.2.6.2; long header names only); the UAS responses to an
+path, each Via row echoed and the To tagged unless it holds `tag=`
+(RFC 3261 8.2.6.2); the UAS responses to an
 inbound INVITE (100/180/200
 and rejection finals); and the SIP MESSAGE that carries a short message's
 RP-DATA to the service centre, or its RP-ACK/RP-ERROR back to the IP-SM-GW
@@ -522,9 +522,8 @@ export namespace imsd::msg {
     }
 
     // The final for an inbound MESSAGE outside a call's dialog — the 200 to one we took, the 480 or
-    // 488 to one we did not: each `Via:` line echoed in order (the response
-    // travels the proxy chain back, RFC 3261 8.2.6.2; long header names only,
-    // not the compact forms), From, To with
+    // 488 to one we did not: each Via row echoed in order (RFC 3261
+    // 8.2.6.2), From, To with
     // `toTag` added unless the request's To holds `tag=` (8.2.6.2 again),
     // Call-ID and CSeq; no body. The shell's answers to any other request
     // outside a call but an INVITE (an OPTIONS, a NOTIFY, a method it does

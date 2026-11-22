@@ -136,6 +136,21 @@ namespace imsd::sip {
         if (ec != std::errc{}) return std::nullopt;
         return v;
     }
+
+    // A CSeq value as its sequence number and its method (RFC 3261 25.1:
+    // 1*DIGIT LWS Method): the digits the trimmed value begins with, less
+    // the zeros before the number, the spaces or tabs after them, then the
+    // method to the value's end. nullopt where no space or tab follows the
+    // digits.
+    std::optional<std::pair<std::string_view, std::string_view>> CSeqParts(std::string_view v) {
+        v = Trim(v);
+        const std::size_t digits = v.find_first_not_of("0123456789");
+        const std::size_t method = v.find_first_not_of(" \t", digits);
+        if (method == digits) return std::nullopt;
+        std::string_view number = v.substr(0, digits);
+        while (number.starts_with('0')) number.remove_prefix(1);
+        return std::pair{number, v.substr(method)};
+    }
 }
 
 export namespace imsd::sip {
@@ -178,9 +193,16 @@ export namespace imsd::sip {
 
     // True for a response of the transaction (callid, cseq) — the reply a
     // wait for that request may judge. A request, another transaction's
-    // response or anything else a socket delivers is not.
+    // response or anything else a socket delivers is not. Two CSeqs are
+    // equal "if the sequence number and the request method are identical"
+    // (RFC 3261 20.16): they are compared so, whatever spaces or tabs part
+    // the two and whatever zeros stand before the number.
     bool ResponseOf(std::string_view msg, std::string_view callid, std::string_view cseq) {
-        return Status(msg).has_value() && Header(msg, "Call-ID") == callid && Header(msg, "CSeq") == cseq;
+        if (!Status(msg).has_value() || Header(msg, "Call-ID") != callid) return false;
+        const auto theirs = Header(msg, "CSeq");
+        if (!theirs) return false;
+        const auto a = CSeqParts(*theirs), b = CSeqParts(cseq);
+        return a && b && *a == *b;
     }
 
     // Retry-After of a response (RFC 3261 20.33), in seconds; nullopt when

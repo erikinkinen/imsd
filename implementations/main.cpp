@@ -341,6 +341,11 @@ socklen_t MakeAddr(std::string_view ip, int port, sockaddr_storage& ss) {
     return sizeof(sockaddr_in);
 }
 
+// The port a socket address names.
+int PortOf(const sockaddr_storage& ss) {
+    return ss.ss_family == AF_INET6 ? ntohs(reinterpret_cast<const sockaddr_in6*>(&ss)->sin6_port) : ntohs(reinterpret_cast<const sockaddr_in*>(&ss)->sin_port);
+}
+
 // ---- SIP over the protected TCP flow --------------------------------------
 enum class Transport { Tcp, Udp };
 constexpr std::string_view TransportName(Transport t) { return t == Transport::Udp ? "UDP" : "TCP"; }
@@ -624,17 +629,35 @@ public:
                 char buf[65535];
                 sockaddr_storage src; socklen_t sl = sizeof src;
                 ssize_t n = recvfrom(us, buf, sizeof buf, 0, reinterpret_cast<sockaddr*>(&src), &sl);
-                if (n <= 0) break;
+                if (n < 0) break;
                 std::string_view sv(buf, static_cast<std::size_t>(n));
                 bool blank = sv.find_first_not_of("\r\n \t") == std::string_view::npos;
                 if (blank) continue;
-                std::string msg(sv);
+                // One datagram = one message, framed as on the client flow
+                // (RFC 3261 18.3): bytes past its Content-Length are
+                // discarded; a request whose body is shorter than its
+                // Content-Length is answered 400 (CutShortRequest says
+                // which), the way any answer goes from here (below);
+                // whatever else DatagramMessage refuses is ignored with a
+                // line. One of white space alone, or of no bytes, was
+                // passed over above.
+                std::string why;
+                auto framed = imsd::sip::DatagramMessage(sv, &why);
+                bool cutShort = false;
+                if (!framed) {
+                    framed = imsd::sip::CutShortRequest(sv);
+                    cutShort = framed.has_value();
+                }
+                if (!framed) {
+                    if (!why.empty()) Log(std::format("UDP: {} on server socket {} — ignored", why, us == udpUc_ ? PortUc : PortUs));
+                    continue;
+                }
+                std::string msg = std::move(*framed);
                 if (imsd::sip::Status(msg).has_value()) {
                     // A response here means the P-CSCF answered to the Via port
                     // instead of the source port of our request (rport) — it
                     // never reaches the client flow. Say so.
-                    int sp = src.ss_family == AF_INET6 ? ntohs(reinterpret_cast<sockaddr_in6*>(&src)->sin6_port) : ntohs(reinterpret_cast<sockaddr_in*>(&src)->sin_port);
-                    Log(std::format("UDP response on server socket {} from port {} ignored: {}", us == udpUc_ ? PortUc : PortUs, sp, sv.substr(0, sv.find("\r\n"))));
+                    Log(std::format("UDP response on server socket {} from port {} ignored: {}", us == udpUc_ ? PortUc : PortUs, PortOf(src), std::string_view(msg).substr(0, msg.find("\r\n"))));
                     continue;
                 }
                 if (!imsd::sip::Status(msg).has_value()) {  // request only
@@ -658,9 +681,15 @@ public:
                                 htons(static_cast<uint16_t>(*vp));
                         if (udpUc_ >= 0) rs = udpUc_;
                     }
-                    out.push_back({std::move(msg), [rs, s, sll](const std::string& r) mutable {
+                    auto reply = [rs, s, sll](const std::string& r) mutable {
                         sendto(rs, r.data(), r.size(), 0, reinterpret_cast<sockaddr*>(&s), sll);
-                    }});
+                    };
+                    if (cutShort) {
+                        Log(std::format("UDP: {} on server socket {} — answered 400", why, us == udpUc_ ? PortUc : PortUs));
+                        reply(imsd::msg::BuildBadRequest(msg, BadRequestSecret()));
+                        continue;
+                    }
+                    out.push_back({std::move(msg), std::move(reply)});
                 }
             }
         }
@@ -2069,9 +2098,12 @@ private:
     // The final of the unprotected REGISTER (callid, CSeq 1) on the init
     // socket, within 8 s of the send or of its last provisional. The socket
     // is bound to the init port, not connected: what else it delivers — a
-    // late final of an earlier attempt, a stray datagram — is logged with
-    // its source port and skipped, never judged as the reply. Closes the
-    // socket; throws when nothing answers.
+    // late final of an earlier attempt, a stray datagram — is skipped,
+    // never judged as the reply, and logged with its source port unless it
+    // holds nothing but line breaks. A datagram is framed as on the other
+    // sockets (RFC 3261 18.3; DatagramMessage), but a request gets no
+    // answer here, whole or cut short: the socket is that REGISTER's own.
+    // Closes the socket; throws when nothing answers.
     std::string AwaitInitialFinal(int us, const std::string& callid) {
         double deadline = Mono() + 8.0;
         char buf[65535];
@@ -2085,10 +2117,16 @@ private:
             setsockopt(us, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
             sockaddr_storage src; socklen_t sl = sizeof src;
             ssize_t n = recvfrom(us, buf, sizeof buf, 0, reinterpret_cast<sockaddr*>(&src), &sl);
-            if (n <= 0) break;
-            std::string m(buf, static_cast<std::size_t>(n));
+            if (n < 0) break;
+            const int sp = PortOf(src);
+            std::string why;
+            auto framed = imsd::sip::DatagramMessage(std::string_view(buf, static_cast<std::size_t>(n)), &why);
+            if (!framed) {
+                if (!why.empty()) Log(std::format("UDP: {} on the init port, from port {} — ignored", why, sp));
+                continue;
+            }
+            std::string m = std::move(*framed);
             if (!imsd::sip::ResponseOf(m, callid, "1 REGISTER")) {
-                int sp = src.ss_family == AF_INET6 ? ntohs(reinterpret_cast<sockaddr_in6*>(&src)->sin6_port) : ntohs(reinterpret_cast<sockaddr_in*>(&src)->sin_port);
                 std::string_view sv = m;
                 Log(std::format("ignoring a datagram on the init port from port {} that is not the unprotected REGISTER's reply: {}", sp, sv.substr(0, sv.find("\r\n"))));
                 continue;

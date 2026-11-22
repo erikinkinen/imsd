@@ -1506,7 +1506,7 @@ public:
             // after the server ports were drained: a submit report that landed
             // during a blocking re-REGISTER below must not count as a timeout
             if (smsOut_ && smsOut_->Deadline() > 0 && Mono() > smsOut_->Deadline()) {
-                ExecuteSms(smsOut_->OnDeadline());
+                ExecuteSms(smsOut_->OnDeadline(Mono()));
                 AfterSms();
             }
             // a concatenated set that got no segment for §7.9's 30 min ages out
@@ -2944,20 +2944,26 @@ private:
             const std::size_t segments = smsOut_->Segments();
             tpMr_ = static_cast<std::uint8_t>(tpMr_ + segments);
             if (segments > 0) SaveTpMr(tpMr_);
-            rpMr_ = static_cast<std::uint8_t>(rpMr_ + segments);
             if (segments > 1) concatRef_++;
             for (const auto& a : actions)
                 if (a.type == imsd::engine::SmsAction::Type::SendClient) DumpRaw("imsd-message-out.raw", a.text);
             ExecuteSms(actions);
-            if (smsOut_ && smsOut_->Done()) smsOut_.reset();
+            if (smsOut_ && smsOut_->Done()) EndSms();
         }
+    }
+
+    // The message in flight has ended: the RP-MR counter goes on after the
+    // last it used (every MESSAGE built for it took one, a repeat too).
+    void EndSms() {
+        rpMr_ = smsOut_->NextRpMr();
+        smsOut_.reset();
     }
 
     // The message in flight ended: the next queued message starts (its
     // TP-MRs went on record when it started).
     void AfterSms() {
         if (!smsOut_ || !smsOut_->Done()) return;
-        smsOut_.reset();
+        EndSms();
         StartNextSms();
     }
 

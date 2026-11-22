@@ -688,6 +688,10 @@ export namespace imsd::sms {
     Bytes DeliverReportError(std::uint8_t fcs) { return {0x00, fcs, 0x00}; }
     constexpr std::uint8_t FcsUnspecified = 0xFF;
     constexpr std::uint8_t FcsTpduNotSupported = 0xB0;
+    // "SM Rejected-Duplicate SM" (9.2.3.22): the cause 9.2.3.6 has the SC
+    // give an SMS-SUBMIT with TP-RD set whose TP-MR is that of the one
+    // before it
+    constexpr std::uint8_t FcsDuplicateRejected = 0xC5;
 
     // Segment capacities (9.2.3.24.1): a lone message, and one with the
     // 8-bit-reference concatenation header (six octets: UDHL + 00 03 r t s).
@@ -878,6 +882,25 @@ export namespace imsd::sms {
             case 111: return "protocol error, unspecified";
             case 127: return "interworking, unspecified";
             default: return std::format("cause {}", cause & 0x7F);
+        }
+    }
+    // Whether an RP-ERROR to a submission invites another attempt at once.
+    // Of the causes table 8.4's part 1 lists for a mobile originating
+    // transfer, Annex E-2 says so of one, 41 temporary failure: "the Mobile
+    // Station may wish to try another short message transfer attempt
+    // almost immediately" (of 38, network out of order, it says that
+    // "immediately reattempting the short message transfer is not likely
+    // to be successful"); and part 1 has every value it does not list
+    // "treated as cause number 41". So: 41, and any value part 1 does not
+    // list.
+    constexpr bool RpCauseIsTemporary(std::uint8_t cause) {
+        switch (cause & 0x7F) {
+            // part 1's values but 41
+            case 1: case 8: case 10: case 11: case 21: case 27: case 28: case 29: case 30: case 38: case 42: case 47:
+            case 50: case 69: case 81: case 95: case 96: case 97: case 98: case 99: case 111: case 127:
+                return false;
+            default:
+                return true;
         }
     }
     constexpr std::uint8_t RpCauseMemoryCapacityExceeded = 22;

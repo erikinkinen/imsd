@@ -1642,7 +1642,10 @@ export namespace imsd::engine {
     // An inbound MESSAGE (TS 24.341 5.3.2.3, 5.3.1.2, 5.3.1.3). An RP-DATA
     // with an SMS-DELIVER is answered 200, handed to the reassembler and,
     // whole, to the bus, and acknowledged with an RP-ACK carrying the
-    // SMS-DELIVER-REPORT in a MESSAGE to the IP-SM-GW; one with an
+    // SMS-DELIVER-REPORT in a MESSAGE to the IP-SM-GW — but one of class 2,
+    // which is for the (U)SIM, is refused with an RP-ERROR instead (cause
+    // 111, TP-FCS 0xFF) and goes no further, unless it is a short message
+    // type 0; one with an
     // SMS-STATUS-REPORT is acknowledged the same way and the report handed
     // over for the shell to match; one whose TPDU is unusable is
     // acknowledged with an RP-ERROR (cause 96, TP-FCS "TPDU not supported")
@@ -1743,6 +1746,24 @@ export namespace imsd::engine {
                 const int total = concat ? d->ud.header.concat->total : 1;
                 const int seq = concat ? d->ud.header.concat->seq : 1;
                 std::string segment = concat ? std::format(", segment {}/{} of set {}", seq, total, d->ud.header.concat->ref) : std::string();
+                if (d->coding.msgClass == 2 && d->pid != imsd::sms::PidShortMessageType0) {
+                    // Class 2 is (U)SIM-specific — a (U)SIM data download (TP-PID 0x7F, which TS
+                    // 23.040 9.2.3.9 has the ME pass to the (U)SIM), or a message for the card's
+                    // EF_SMS: TS 23.038 4 has the MS "ensure that the message has been transferred
+                    // to the SMS data field in the (U)SIM before sending an acknowledgement" and
+                    // return "protocol error, unspecified" when it "cannot be stored in the (U)SIM
+                    // and there is other short message storage available" (the clause excepts a
+                    // download for an MS supporting the (U)SIM Application Toolkit; imsd has none).
+                    // imsd has no way to the card for either, so an RP-ERROR with that cause is its
+                    // answer to both, each segment's on its own: not stored, not handed over — an
+                    // RP-ACK would say the card has it. A short message type 0 is no part of this,
+                    // whatever its class: 9.2.3.9 has it received "irrespective of whether there is
+                    // memory available in the (U)SIM or ME or not", and it goes the way of any
+                    // type 0 below (stored and handed over: AGENTS.md §7.9 has that departure).
+                    r.actions.push_back(SmsAction{SmsAction::Type::Log, std::format("short message from {} via {} at {}{}: class 2{} ({} bytes), which imsd cannot pass to the (U)SIM: refused", d->from.Number(), sc, d->scts, segment, d->pid == imsd::sms::PidSimDataDownload ? ", a (U)SIM data download" : "", rp.tpdu.size())});
+                    report(imsd::sms::BuildRpError(rp.mr, imsd::sms::RpCauseProtocolError, imsd::sms::DeliverReportError(imsd::sms::FcsUnspecified)), "delivery report RP-ERROR");
+                    return r;
+                }
                 r.actions.push_back(SmsAction{SmsAction::Type::Log, std::format("short message from {} via {} at {}{}: {} ({} bytes)", d->from.Number(), sc, d->scts, segment, d->ud.alphabet == imsd::sms::Alphabet::Octet ? "8-bit data" : "text", rp.tpdu.size())});
                 if (auto whole = reassembler.Add(*d, now)) {
                     SmsAction a{SmsAction::Type::Received};

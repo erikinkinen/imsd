@@ -408,6 +408,10 @@ export namespace imsd::sms {
 
     constexpr std::uint8_t DcsGsm7 = 0x00;
     constexpr std::uint8_t DcsUcs2 = 0x08;
+    // TP-PID "(U)SIM Data download" (TS 23.040 9.2.3.9): with a class 2 coding, a message for the card whole
+    constexpr std::uint8_t PidSimDataDownload = 0x7F;
+    // TP-PID "Short Message Type 0" (9.2.3.9): received whatever memory there is; no message for the card
+    constexpr std::uint8_t PidShortMessageType0 = 0x40;
 
     // ---- TS 23.040 9.2.3.24: the user-data header -------------------------
 

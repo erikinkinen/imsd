@@ -69,11 +69,11 @@ session and root may place, answer and end calls; an ssh login may not.
 
 Off unless `SMS_OVER_IMS=1` is set in `/etc/imsd.env`. On, imsd sends texts
 over the IMS registration it already holds, through the SIM's service
-centre or the one `SMSC` names, and receives texts the network delivers over IMS;
+centre or the one `SMSC` names, and receives texts over IMS;
 its store for received texts is `/var/lib/imsd/sms`, and a text in it stays
 until a messaging app deletes it. Apps that read ModemManager, such as Spacebar and
-Chatty, do not see texts that arrive this way; `imsd-messages`, the app built
-for imsd's `net.catcrafts.IMS1.Messaging` interface, shows them. The details are
+Chatty, do not see texts that arrive this way; `imsd-messages` is the app built
+for imsd's `net.catcrafts.IMS1.Messaging` interface. The details are
 in AGENTS.md: the behaviour and the store in §7.9, the interface in §8.4,
 what was verified on which network in §5.
 

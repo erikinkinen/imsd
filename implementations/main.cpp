@@ -1676,6 +1676,7 @@ private:
     std::string smsc_;                                // the service centre's number (empty: none known)
     std::vector<std::uint8_t> scAddress_;             // the same as the RP-DATA's destination: [octets][toa][digits]
     std::optional<std::uint8_t> smsValidity_;         // EF_SMSP's TP-Validity-Period
+    imsd::engine::RecentSubmissions smsSubmitted_;    // the Call-IDs of the MESSAGEs our submissions went out in, an hour each: a late submit report is answered 200, not 488
     std::optional<imsd::engine::SmsOutbound> smsOut_; // the message in flight
     std::deque<std::pair<std::string, imsd::engine::SmsOutbound::Params>> smsPending_;   // queued behind it
     std::set<std::string> reportCallIds_;             // the delivery reports' Call-IDs, each until a final comes for it
@@ -2932,7 +2933,7 @@ private:
             p.tpMr = tpMr_; p.rpMr = rpMr_; p.concatRef = concatRef_;
             const bool wantsReport = p.statusReport;
             const std::string destination = p.number;
-            smsOut_.emplace(ctx_, rng_, id, std::move(p));
+            smsOut_.emplace(ctx_, rng_, smsSubmitted_, id, std::move(p));
             auto actions = smsOut_->Start(Mono());
             // on record from the start — the SC may deliver segment 1 and report on
             // it while segment 2 is still in flight — and only for a message that
@@ -3016,7 +3017,7 @@ private:
             if (reply_) reply_(*again);
             return;
         }
-        auto r = imsd::engine::OnSmsMessage(ctx_, rng_, msg, reassembler_, smsOut_ ? &*smsOut_ : nullptr, Mono());
+        auto r = imsd::engine::OnSmsMessage(ctx_, rng_, msg, reassembler_, smsOut_ ? &*smsOut_ : nullptr, smsSubmitted_, Mono());
         recentMessages_.Remember(key, r.response, Mono());
         if (reply_) reply_(r.response);
         if (!r.reportCallId.empty()) reportCallIds_.insert(r.reportCallId);

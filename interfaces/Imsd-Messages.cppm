@@ -29,6 +29,7 @@ export module Imsd:Messages;
 import std;
 import :Util;
 import :Aka;
+import :Ipsec;
 import :Sip;
 
 export namespace imsd::msg {
@@ -47,7 +48,9 @@ export namespace imsd::msg {
         // of every request we send over it. TCP unless the engine fell back
         // to, or was told to use, UDP.
         std::string transport = "TCP";
-        std::string ealgOffer = "aes-cbc";
+        // The ESP ciphers Security-Client offers, in order (canonical names:
+        // imsd::ipsec::ParseEalgOffer).
+        std::vector<std::string> ealgOffer = imsd::ipsec::DefaultEalgOffer();
         // RFC 7254 IMEI URN for +sip.instance (e.g. urn:gsma:imei:35999999-
         // 000000-1); empty omits the parameter.
         std::string instanceId;
@@ -101,12 +104,18 @@ export namespace imsd::msg {
         return std::format("Via: SIP/2.0/{} {};branch=z9hG4bK{};rport", transport, imsd::util::HostPort(c.local, port), branch);
     }
 
-    // Security-Client value: the SPIs and protected ports offered for the SA
-    // pairs this REGISTER may set up — the in-use ones on an initial
-    // registration, new SPIs and a new client port on a reregistration
-    // (TS 24.229 5.1.1.4.2 d; TS 33.203 7.4.0: the server port stays).
+    // Security-Client value: one mechanism per offered cipher, each with the
+    // SPIs and protected ports offered for the SA pairs this REGISTER may
+    // set up — the in-use ones on an initial registration, new SPIs and a
+    // new client port on a reregistration (TS 24.229 5.1.1.4.2 d; TS 33.203
+    // 7.4.0: the server port stays). One pair of SPIs and one of ports for
+    // the whole list (TS 33.203 7.2 NOTE 1, NOTE 2), the mechanisms
+    // comma-separated in one header field (Annex H).
     inline std::string SecurityClient(const Context& c, std::uint32_t spiUc, std::uint32_t spiUs, int portUc, int portUs) {
-        return std::format("Security-Client: ipsec-3gpp; alg=hmac-sha-1-96; ealg={}; " "spi-c={}; spi-s={}; port-c={}; port-s={}", c.ealgOffer, spiUc, spiUs, portUc, portUs);
+        std::string v;
+        for (const std::string& ealg : c.ealgOffer)
+            v += std::format("{}ipsec-3gpp; alg=hmac-sha-1-96; ealg={}; " "spi-c={}; spi-s={}; port-c={}; port-s={}", v.empty() ? "" : ", ", ealg, spiUc, spiUs, portUc, portUs);
+        return std::format("Security-Client: {}", v);
     }
     inline std::string SecurityClient(const Context& c, std::uint32_t spiUc, std::uint32_t spiUs) {
         return SecurityClient(c, spiUc, spiUs, c.portUc, c.portUs);

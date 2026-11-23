@@ -1380,7 +1380,15 @@ public:
         outDir_ = EnvOr("OUT_DIR", StateDir());
         rtpPort_ = std::atoi(EnvOr("RTP_PORT", "50004").c_str());
         precond_ = EnvOr("PRECOND", "0") == "1";
-        ealgOffer_ = EnvOr("EALG", "aes-cbc");
+        // EALG: the ESP ciphers Security-Client offers, in the order
+        // written (imsd::ipsec::ParseEalgOffer: with no cipher named, the
+        // default list). A name imsd cannot install is passed over with a
+        // line.
+        {
+            imsd::ipsec::EalgSetting ealg = imsd::ipsec::ParseEalgOffer(EnvOr("EALG", ""));
+            for (const std::string& u : ealg.unknown) Log(std::format("EALG entry '{}' is not a cipher imsd can install; ignored", u));
+            ealgOffer_ = std::move(ealg.ciphers);
+        }
         // SIP_TRANSPORT: the protected leg's transport. auto (default) = TCP,
         // and when the P-CSCF never answers the TCP connect, a fresh
         // registration over UDP; tcp / udp force one. The challenge (first
@@ -1650,7 +1658,8 @@ private:
     }
 
     // config
-    std::string pcscf_, dev_, outDir_, local_, ealgOffer_, mediaBin_;
+    std::string pcscf_, dev_, outDir_, local_, mediaBin_;
+    std::vector<std::string> ealgOffer_;   // the ESP ciphers offered, in order
     // The P-CSCF a fresh registration goes to (PCSCF=, else the first of
     // PCSCF_DISCOVERED=) and the whole discovered list. pcscf_ is the one in
     // use: the same, or the kernel's SA peer while a resumed registration
@@ -1795,6 +1804,11 @@ private:
         ctx_.ealgOffer = ealgOffer_;
         SetTransport(transport_);
         Log(std::format("SIP transport: {} ({})", TransportName(transport_), sipPolicy_));
+        {
+            std::string list;
+            for (const std::string& e : ealgOffer_) list += (list.empty() ? "" : ", ") + e;
+            Log(std::format("ESP ciphers offered: {}", list));
+        }
         // USER_AGENT overrides (some networks fingerprint UAs — setting the
         // stock firmware's build string gives oracle parity, journal/ims.md
         // s53); USER_AGENT= (empty) omits the header.
@@ -2095,8 +2109,8 @@ private:
             ss_ += line;
         }
         Log(std::format("Security-Server: {}", ss_));
-        // Algorithms from the mechanism we select against our offer (RFC
-        // 3329 §2.3.1), SPIs/ports from the entry carrying them (O2 lists
+        // Algorithms from the mechanism ParseSecurityServer selects against
+        // our offer, SPIs/ports from the entry carrying them (O2 lists
         // six and marks one; ims ledger F11). An answer we cannot use is a
         // deferral on the throttle schedule, not a fatal: a fatal restarts
         // imsd every RestartSec, an initial REGISTER each time.

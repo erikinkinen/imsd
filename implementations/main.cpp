@@ -1968,8 +1968,9 @@ private:
         // SUBSCRIBE and the INVITEs echo: the 401's whole Security-Server
         // list (RFC 3329 §2.3.1), from the state file since 0.3.12, or the
         // one-mechanism entry rebuilt from the SA — Imsd:Ipsec chooses
-        // (ChooseResumeSecurityVerify). The rebuilt entry is KPN's answer to
-        // the default offer in the same bytes, not a list such as O2's six,
+        // (ChooseResumeSecurityVerify). The rebuilt entry names the pair's
+        // own algorithms: KPN's answer to the default offer in the same
+        // bytes, not a list such as O2's six,
         // which the RFC has the server answer with a 494; a refused resume
         // registers fresh where there is a fresh target (§7.2 step 1 otherwise).
         auto rsv = imsd::ipsec::ChooseResumeSecurityVerify(ps->securityServer.value_or(""), *sa, ealgOffer_);

@@ -83,8 +83,13 @@ export namespace imsd::ipsec {
     }
 
     // The ESP ciphers offered in Security-Client when EALG names none, in
-    // the order offered.
-    std::vector<std::string> DefaultEalgOffer() { return {"aes-cbc"}; }
+    // the order offered. The UE announces the IPsec algorithms it supports
+    // (TS 24.229 5.1.1.2.2 d; TS 33.203 7.2), and of the ciphers it must
+    // support (7.1 by TS 33.210 5.3.3: RFC 8221's NULL, AES-CBC and
+    // AES-GCM) these are the two EncArgs can key. Whether the signalling is
+    // encrypted is the P-CSCF's choice (TS 33.203 5.1.3); aes-cbc comes
+    // first for a P-CSCF that goes by the UE's order.
+    std::vector<std::string> DefaultEalgOffer() { return {"aes-cbc", "null"}; }
 
     // An EALG setting ("aes-cbc, null") read as the ciphers to offer, in the
     // order written: case-insensitive, spaces and tabs ignored, "3des" for

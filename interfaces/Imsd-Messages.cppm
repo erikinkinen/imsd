@@ -9,7 +9,8 @@ context and the per-request variables (tags, branches, CSeq) so the builders
 are pure functions with no hidden state: the engine owns the dialog bookkeeping
 and the transport owns the socket, this module only formats bytes. That makes
 each message byte-pinnable — tests/Messages compares a REGISTER pair and an INVITE
-with strings cross-generated from the Python reference stack, header for header.
+with strings cross-generated from the Python reference stack, header for header
+but for the divergences that suite's header names.
 
 Covers: the unprotected + protected REGISTER and the refresh re-REGISTER
 (sec-agree, Security-Client/Verify, AKAv1-MD5 Authorization); the INVITE with

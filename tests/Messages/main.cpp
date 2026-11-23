@@ -8,7 +8,7 @@
 // by the lines of one 180 and by its answers to an INVITE in long and in
 // compact form). A divergence here is a wire-format change, i.e. a
 // registration or call that the commercial IMS core may reject; these are the
-// hardest pins in the project. Two deliberate post-parity divergences:
+// hardest pins in the project. Three deliberate post-parity divergences:
 // the REGISTER Contact carries +sip.instance and the MMTEL ICSI feature tag
 // (the Python stack registered without them, which made the network divert
 // incoming calls to voicemail — see ContactFeatures in Imsd:Messages), and
@@ -16,7 +16,9 @@
 // TS 24.229 coding and what the stock modem sends on the wire; the Python
 // stack's plain-colon form is a different string under RFC 3841 matching
 // and left terminating access-domain selection routing incoming calls to
-// CS fallback (observed live 2026-07-20). Then the SMS over IP shapes: the
+// CS fallback (observed live 2026-07-20); and the REGISTERs' Security-Client
+// carries the default offer's two mechanisms, where the Python stack offered
+// one cipher. Then the SMS over IP shapes: the
 // +g.3gpp.smsip Contact tag behind Context::smsOverIp, the MESSAGE carrying
 // an RP-DATA to the service centre and the one carrying an RP-ACK to the
 // IP-SM-GW with In-Reply-To (TS 24.341 5.3.1.2, 5.3.2.4), and a final other
@@ -68,7 +70,7 @@ namespace {
         "Authorization: Digest username=\"001010123456789@ims.mnc001.mcc001.3gppnetwork.org\", realm=\"ims.mnc001.mcc001.3gppnetwork.org\", uri=\"sip:ims.mnc001.mcc001.3gppnetwork.org\", nonce=\"\", response=\"\"\r\n"
         "Require: sec-agree\r\n"
         "Proxy-Require: sec-agree\r\n"
-        "Security-Client: ipsec-3gpp; alg=hmac-sha-1-96; ealg=aes-cbc; spi-c=7449812; spi-s=176466735; port-c=45061; port-s=45062\r\n"
+        "Security-Client: ipsec-3gpp; alg=hmac-sha-1-96; ealg=aes-cbc; spi-c=7449812; spi-s=176466735; port-c=45061; port-s=45062, ipsec-3gpp; alg=hmac-sha-1-96; ealg=null; spi-c=7449812; spi-s=176466735; port-c=45061; port-s=45062\r\n"
         "Supported: sec-agree, path\r\n"
         "Expires: 600000\r\n"
         "P-Access-Network-Info: 3GPP-E-UTRAN-FDD;utran-cell-id-3gpp=0010112340ABCDE0\r\n"
@@ -88,7 +90,7 @@ namespace {
         "Authorization: Digest username=\"001010123456789@ims.mnc001.mcc001.3gppnetwork.org\", realm=\"ims.mnc001.mcc001.3gppnetwork.org\", uri=\"sip:ims.mnc001.mcc001.3gppnetwork.org\", nonce=\"NONCEXYZ\", qop=auth, nc=00000001, cnonce=\"CNONCE0123456789\", response=\"RESP0000\", algorithm=AKAv1-MD5\r\n"
         "Require: sec-agree\r\n"
         "Proxy-Require: sec-agree\r\n"
-        "Security-Client: ipsec-3gpp; alg=hmac-sha-1-96; ealg=aes-cbc; spi-c=7449812; spi-s=176466735; port-c=45061; port-s=45062\r\n"
+        "Security-Client: ipsec-3gpp; alg=hmac-sha-1-96; ealg=aes-cbc; spi-c=7449812; spi-s=176466735; port-c=45061; port-s=45062, ipsec-3gpp; alg=hmac-sha-1-96; ealg=null; spi-c=7449812; spi-s=176466735; port-c=45061; port-s=45062\r\n"
         "Security-Verify: ipsec-3gpp; q=0.1; alg=hmac-sha-1-96; ealg=aes-cbc; spi-c=86438593; spi-s=86438592; port-c=33421; port-s=6000\r\n"
         "Supported: sec-agree, path\r\n"
         "Expires: 600000\r\n"
@@ -187,7 +189,8 @@ namespace {
 int main() {
     Context c = MakeCtx();
 
-    // ---- REGISTER (initial + protected), byte-exact vs Python
+    // ---- REGISTER (initial + protected), byte-exact (the header of this
+    // file has what differs from the Python stack's bytes)
     Eq(BuildRegisterInitial(c, "REGCALLID@2001:db8::db43", "FTAG5678",
                             "REGBRANCH123456", 7449812u, 176466735u),
        Reg1, "unprotected REGISTER");
@@ -205,7 +208,7 @@ int main() {
     {
         std::string auth = AuthAka(c, "NONCEXYZ", "CNONCE0123456789", "RESP0000");
         std::string r3 = BuildRegisterProtected(c, "REGCALLID@2001:db8::db43", "FTAG5678", "REGBRANCH123456", 3, 55555u, 66666u, auth, 45063);
-        Check(r3.contains("\r\nSecurity-Client: ipsec-3gpp; alg=hmac-sha-1-96; ealg=aes-cbc; spi-c=55555; spi-s=66666; port-c=45063; port-s=45062\r\n"), "refresh Security-Client: new SPIs, a new client port, the same server port");
+        Check(r3.contains("\r\nSecurity-Client: ipsec-3gpp; alg=hmac-sha-1-96; ealg=aes-cbc; spi-c=55555; spi-s=66666; port-c=45063; port-s=45062, ipsec-3gpp; alg=hmac-sha-1-96; ealg=null; spi-c=55555; spi-s=66666; port-c=45063; port-s=45062\r\n"), "refresh Security-Client: new SPIs, a new client port, the same server port, in both mechanisms");
         Check(r3.contains("\r\nCSeq: 3 REGISTER\r\n") && r3.contains("\r\nVia: SIP/2.0/TCP [2001:db8::db43]:45062;") && r3.contains("@[2001:db8::db43]:45062>"), "refresh: CSeq+1, the server port in Via and Contact");
         Check(r3.contains(std::format("\r\n{}\r\n", auth)), "refresh carries the last challenge answer verbatim");
         std::string r3same = BuildRegisterProtected(c, "REGCALLID@2001:db8::db43", "FTAG5678", "REGBRANCH123456", 3, 55555u, 66666u, auth);
@@ -216,6 +219,9 @@ int main() {
     // every one with the REGISTER's SPIs and ports
     {
         Check(c.ealgOffer == imsd::ipsec::DefaultEalgOffer(), "the default context offers the default list");
+        Context one = c;
+        one.ealgOffer = {"aes-cbc"};
+        Check(BuildRegisterInitial(one, "REGCALLID@2001:db8::db43", "FTAG5678", "REGBRANCH123456", 7449812u, 176466735u).contains("\r\nSecurity-Client: ipsec-3gpp; alg=hmac-sha-1-96; ealg=aes-cbc; spi-c=7449812; spi-s=176466735; port-c=45061; port-s=45062\r\n"), "one cipher offered: one mechanism, the header as it was before the default offer had two");
         Context two = c;
         two.ealgOffer = {"aes-cbc", "null"};
         std::string r1 = BuildRegisterInitial(two, "REGCALLID@2001:db8::db43", "FTAG5678", "REGBRANCH123456", 7449812u, 176466735u);

@@ -302,7 +302,7 @@ int main() {
             Check(m.text == "ipsec-3gpp;q=0.94;alg=hmac-sha-1-96;mod=trans;spi-c=129427852;spi-s=133937015;port-c=6051;port-s=6060", "O2/null: selected text verbatim");
             Check(ss->mechanisms[1].ealg == "des-ede3-cbc" && !ss->mechanisms[1].spiPs, "O2/null: the 3DES entry is parsed but carries no SPIs");
         }
-        // the default offer (EALG=aes-cbc): the spec picks sha1+aes (q=0.98); the SPIs stay with the marked entry
+        // an offer of aes-cbc alone: sha1+aes (q=0.98) is the offered entry; the SPIs stay with the marked entry
         auto sa = ParseSecurityServer(O2, "hmac-sha-1-96", {"aes-cbc"});
         Check(sa && sa->selected == 5 && sa->offerMatched, "O2/aes: sha1+aes-cbc (q=0.98) selected for the aes offer");
         Check(sa && sa->carrier == 3 && sa->Carrier().spiPs == 133937015u && sa->Carrier().portPs == 6060, "O2/aes: SPIs/ports from the entry carrying them");
@@ -333,7 +333,7 @@ int main() {
     // ---- the offer: EALG as a list, the default when it names nothing
     {
         using L = std::vector<std::string>;
-        Check(DefaultEalgOffer() == L{"aes-cbc"}, "default offer: aes-cbc");
+        Check(DefaultEalgOffer() == L{"aes-cbc", "null"}, "default offer: aes-cbc, then null");
         Check(ParseEalgOffer("null").ciphers == L{"null"} && ParseEalgOffer("aes-cbc").ciphers == L{"aes-cbc"}, "EALG: one name is a list of one");
         Check(ParseEalgOffer("null,aes-cbc").ciphers == L{"null", "aes-cbc"}, "EALG: the order written is the order offered");
         Check(ParseEalgOffer(" AES-CBC ,\tNull ").ciphers == L{"aes-cbc", "null"}, "EALG: case, spaces and tabs ignored");

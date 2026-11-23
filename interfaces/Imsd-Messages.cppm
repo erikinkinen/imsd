@@ -352,7 +352,8 @@ export namespace imsd::msg {
 
     // The identity we sign our own requests with: the registered public
     // identity (P-Associated-URI sip: entry), else the tel: one, and the
-    // IMSI-derived temporary IMPU only before either is learned. 3GPP allows
+    // identity's own (an ISIM's first, or the IMSI-derived temporary IMPU)
+    // only before either is learned. 3GPP allows
     // the temporary IMPU in REGISTER alone; a P-CSCF that does not overwrite
     // From shows it to the callee (Telia, 2026-09-01: the reporter's IMSI on
     // the far phone) and a strict one may reject the request.

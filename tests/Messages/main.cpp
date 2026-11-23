@@ -18,7 +18,9 @@
 // and left terminating access-domain selection routing incoming calls to
 // CS fallback (observed live 2026-07-20); and the REGISTERs' Security-Client
 // carries the default offer's two mechanisms, where the Python stack offered
-// one cipher. Then the SMS over IP shapes: the
+// one cipher. The two REGISTERs once more on an identity an ISIM holds: the
+// pinned ones with the card's names in place of the derived ones. Then the
+// SMS over IP shapes: the
 // +g.3gpp.smsip Contact tag behind Context::smsOverIp, the MESSAGE carrying
 // an RP-DATA to the service centre and the one carrying an RP-ACK to the
 // IP-SM-GW with In-Reply-To (TS 24.341 5.3.1.2, 5.3.2.4), and a final other
@@ -249,6 +251,42 @@ int main() {
         Check(BuildSubscribeReg(cu, "SUBCALLID@2001:db8::db43", "STAG1234", "SUBBRANCH0000000000").contains("\r\nVia: SIP/2.0/UDP [2001:db8::db43]:45062;"), "SUBSCRIBE Via follows transport=UDP");
         Check(BuildRegisterInitial(cu, "REGCALLID@2001:db8::db43", "FTAG5678", "REGBRANCH123456", 7449812u, 176466735u).contains("\r\nVia: SIP/2.0/UDP [2001:db8::db43]:5060;"), "initial REGISTER Via is UDP regardless");
         Check(BuildRegisterProtected(c, "REGCALLID@2001:db8::db43", "FTAG5678", "REGBRANCH123456", 2, 7449812u, 176466735u, auth).contains("\r\nVia: SIP/2.0/TCP [2001:db8::db43]:45062;"), "default transport stays TCP");
+    }
+
+    // ---- the REGISTERs of an identity an ISIM holds (imsd::aka::IsimIdentity):
+    // every name is the card's — the Request-URI the home domain's, From and
+    // To the public identity, the digest's username the private identity,
+    // its realm the home domain; the rest of the message is the one pinned
+    // above.
+    {
+        Context ci = c;
+        ci.id = *imsd::aka::IsimIdentity(c.id, "001010123456789@private.example.net", "one.example.net", "sip:001010123456789@one.example.net");
+        std::string want1(Reg1);
+        auto swap = [](std::string& s, std::string_view from, std::string_view to) {
+            int n = 0;
+            for (std::size_t at = s.find(from); at != std::string::npos; at = s.find(from, at + to.size())) { s.replace(at, from.size(), to); n++; }
+            return n;
+        };
+        Check(swap(want1, "REGISTER sip:ims.mnc001.mcc001.3gppnetwork.org SIP/2.0", "REGISTER sip:one.example.net SIP/2.0") == 1, "the pinned REGISTER has one Request-URI");
+        Check(swap(want1, "<sip:001010123456789@ims.mnc001.mcc001.3gppnetwork.org>", "<sip:001010123456789@one.example.net>") == 2, "the pinned REGISTER has the public identity in From and To");
+        Check(swap(want1, "username=\"001010123456789@ims.mnc001.mcc001.3gppnetwork.org\", realm=\"ims.mnc001.mcc001.3gppnetwork.org\", uri=\"sip:ims.mnc001.mcc001.3gppnetwork.org\"",
+                   "username=\"001010123456789@private.example.net\", realm=\"one.example.net\", uri=\"sip:one.example.net\"") == 1, "the pinned REGISTER has one digest");
+        Check(!want1.contains("3gppnetwork.org"), "no derived name is left in the expected REGISTER");
+        Eq(BuildRegisterInitial(ci, "REGCALLID@2001:db8::db43", "FTAG5678", "REGBRANCH123456", 7449812u, 176466735u), want1, "unprotected REGISTER of an ISIM's identity");
+
+        std::string want2(Reg2);
+        swap(want2, "REGISTER sip:ims.mnc001.mcc001.3gppnetwork.org SIP/2.0", "REGISTER sip:one.example.net SIP/2.0");
+        swap(want2, "<sip:001010123456789@ims.mnc001.mcc001.3gppnetwork.org>", "<sip:001010123456789@one.example.net>");
+        swap(want2, "username=\"001010123456789@ims.mnc001.mcc001.3gppnetwork.org\", realm=\"ims.mnc001.mcc001.3gppnetwork.org\", uri=\"sip:ims.mnc001.mcc001.3gppnetwork.org\"",
+             "username=\"001010123456789@private.example.net\", realm=\"one.example.net\", uri=\"sip:one.example.net\"");
+        Check(!want2.contains("3gppnetwork.org"), "no derived name is left in the expected protected REGISTER");
+        std::string auth = AuthAka(ci, "NONCEXYZ", "CNONCE0123456789", "RESP0000");
+        Eq(BuildRegisterProtected(ci, "REGCALLID@2001:db8::db43", "FTAG5678", "REGBRANCH123456", 2, 7449812u, 176466735u, auth), want2, "protected REGISTER of an ISIM's identity");
+        // the Contact keeps the binding's own user-part: the IMSI here, as in
+        // the pinned message (an old state file's shape)
+        Check(BuildRegisterInitial(ci, "REGCALLID@2001:db8::db43", "FTAG5678", "REGBRANCH123456", 7449812u, 176466735u).contains("\r\nContact: <sip:001010123456789@[2001:db8::db43]:5060>"), "the Contact is not the public identity");
+        // RuriFor with a home domain that is not a derived one
+        Eq(RuriFor("+31612345678", ci.id.domain), "sip:+31612345678@one.example.net;user=phone", "RuriFor puts a number at the domain it is given, an ISIM's here");
     }
 
     // ---- RuriFor variants

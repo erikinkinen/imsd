@@ -248,20 +248,29 @@ export namespace imsd::aka {
 
     // ---- AUTHENTICATE(AKA) APDU (ISO 7816-4 over the qmicli UIM channel) ----
 
+    // The class byte of a command on a logical channel (ETSI TS 102 221
+    // 10.1.1): '0X' with the channel in its two low bits for the standard
+    // channels 0 to 3, '4X' with the channel less four in its low nibble for
+    // the extended ones, 4 to 19. Before 1.2.3 the channel number itself was
+    // the class byte, which is the first form only: a command for channel 4
+    // went out as '04', channel 0 with a secure-messaging bit set.
+    inline int ClassByte(int channel) {
+        return channel < 4 ? channel & 0x03 : 0x40 | ((channel - 4) & 0x0F);
+    }
+
     // The command APDU (hex, no separators) for a 3G AKA authentication:
-    //   CLA=<channel byte>  INS=88  P1=00  P2=81  Lc  [10 RAND(16) 10 AUTN(16)]
-    // `channel` is the logical-channel number qmicli returned; the CLA low
-    // nibble carries it (Python: cla = "%02x" % ch).
+    //   CLA=<class byte>  INS=88  P1=00  P2=81  Lc  [10 RAND(16) 10 AUTN(16)]
+    // `channel` is the logical-channel number qmicli returned.
     std::string BuildAkaApdu(int channel, std::span<const std::uint8_t> rand16, std::span<const std::uint8_t> autn16) {
         std::string data = std::format("10{}10{}", imsd::util::ToHex(rand16), imsd::util::ToHex(autn16));
         std::size_t lc = data.size() / 2;
         // CLA INS=88 P1=00 P2=81 Lc <data>
-        return std::format("{:02x}880081{:02x}{}", channel, lc, data);
+        return std::format("{:02x}880081{:02x}{}", ClassByte(channel), lc, data);
     }
 
     // GET RESPONSE APDU for when the card answers 61xx (xx bytes available).
     std::string BuildGetResponseApdu(int channel, int le) {
-        return std::format("{:02x}c00000{:02x}", channel, le & 0xFF);
+        return std::format("{:02x}c00000{:02x}", ClassByte(channel), le & 0xFF);
     }
 
     struct AkaResult {

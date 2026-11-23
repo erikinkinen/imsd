@@ -99,6 +99,20 @@ int main() {
         Check(BuildGetResponseApdu(0x01, 0x2E) == "01c000002e", "GET RESPONSE APDU");
     }
     {
+        // the class byte (TS 102 221 10.1.1, tables 10.3 and 10.4a): the
+        // channel itself for 0 to 3, '4X' with the channel less four for 4
+        // to 19
+        Check(ClassByte(0) == 0x00 && ClassByte(1) == 0x01 && ClassByte(3) == 0x03, "class byte of a standard channel is the channel");
+        Check(ClassByte(4) == 0x40, "class byte of channel 4 is 40");
+        Check(ClassByte(5) == 0x41, "class byte of channel 5 is 41");
+        Check(ClassByte(19) == 0x4F, "class byte of channel 19 is 4f");
+        std::vector<std::uint8_t> rnd(16, 0x11), autn(16, 0x22);
+        Check(BuildAkaApdu(3, rnd, autn).starts_with("0388008122"), "AUTHENTICATE on channel 3 starts 03");
+        Check(BuildAkaApdu(4, rnd, autn).starts_with("4088008122"), "AUTHENTICATE on channel 4 starts 40, not 04");
+        Check(BuildAkaApdu(4, rnd, autn).substr(2) == BuildAkaApdu(1, rnd, autn).substr(2), "the channel changes the class byte and nothing else");
+        Check(BuildGetResponseApdu(7, 0x35) == "43c0000035", "GET RESPONSE on channel 7 starts 43");
+    }
+    {
         // DB | 08 RES | 10 CK | 10 IK | SW1 SW2(9000)
         std::vector<std::uint8_t> body = {0xDB, 0x08};
         for (int i = 0; i < 8; i++) body.push_back(0xA0 + i);   // RES

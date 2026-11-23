@@ -253,7 +253,10 @@ What the suites pin:
   form (the RFC's §4.1–4.2.3 examples, idempotence on `inet_ntop`-shaped
   text, what is refused), the address-list parser, hex/base64, MD5.
 - `Aka` — the AKAv1-MD5 digest, identity derivation, the `qmicli`/`mmcli`
-  text parsers, the AUTHENTICATE APDU and its response parser.
+  text parsers, the AUTHENTICATE APDU and its response parser, the class
+  byte of a command on a logical channel (the channel itself for 0 to 3,
+  `4X` for 4 to 19 — TS 102 221 10.1.1; AUTHENTICATE on channels 3 and
+  4, GET RESPONSE on channel 7).
 - `Ipsec` — the exact `ip xfrm` argv lists for the SA pairs, the `EALG`
   setting, the Security-Server mechanism selection against one offered
   cipher and against two (KPN's entry and Odido's, O2's six with the SPIs

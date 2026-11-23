@@ -17,7 +17,8 @@ an AMR-WB SDP offer and IMS MMTEL feature tags; the in-dialog PRACK/BYE and
 2xx/non-2xx ACK; CANCEL (reusing the INVITE branch); the 200 OK that echoes
 an inbound request's dialog headers; the finals of the inbound MESSAGE
 path, each Via row echoed and the To tagged unless it holds `tag=`
-(RFC 3261 8.2.6.2); the UAS responses to an
+(RFC 3261 8.2.6.2); the 400 to a request whose datagram ended before its
+body did (18.3); the UAS responses to an
 inbound INVITE (100/180/200
 and rejection finals); and the SIP MESSAGE that carries a short message's
 RP-DATA to the service centre, or its RP-ACK/RP-ERROR back to the IP-SM-GW

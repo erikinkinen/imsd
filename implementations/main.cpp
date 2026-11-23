@@ -2085,7 +2085,7 @@ private:
         std::vector<std::uint8_t> autn16(raw->begin() + 16, raw->begin() + 32);
         // Every Security-Server instance is one comma-list (RFC 3261
         // §7.3.1); the joined value is what Security-Verify echoes — RFC
-        // 3329 §2.2 wants the whole list back, not the chosen entry.
+        // 3329 §2.3.1 wants the whole list back, not the chosen entry.
         auto ssLines = imsd::sip::Headers(resp, "Security-Server");
         if (ssLines.empty()) throw std::runtime_error("no Security-Server");
         ss_.clear();

@@ -66,8 +66,8 @@ export namespace imsd::ipsec {
         return std::nullopt;
     }
 
-    // Canonical ealg name: absent is the null cipher (RFC 3329 §2.2), "3des"
-    // (imsd's EALG alias) is des-ede3-cbc. Used on both sides of the
+    // Canonical ealg name: absent is the null cipher (RFC 3329 Appendix A),
+    // "3des" (imsd's EALG alias) is des-ede3-cbc. Used on both sides of the
     // offer/answer comparison.
     std::string NormalizeEalg(std::string_view ealg) {
         if (ealg.empty()) return "null";

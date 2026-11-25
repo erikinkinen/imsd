@@ -1512,6 +1512,16 @@ public:
             sipPolicy_ = "auto";
         }
         transport_ = sipPolicy_ == "udp" ? Transport::Udp : Transport::Tcp;
+        // CRLF_KEEPALIVE=<seconds>: an RFC 5626 4.4.1 ping that often on the
+        // idle TCP flow, for a P-CSCF that drops a flow it hears nothing on.
+        // None by default (until 1.2.3: one every 30 s): no registration of
+        // imsd's negotiates them, and a ping can wake a suspended phone
+        // afterwards (AGENTS.md §13). An empty value is as none; any other
+        // that is no whole number of seconds is reported and sends none.
+        if (std::string v = EnvOr("CRLF_KEEPALIVE", ""); !v.empty()) {
+            if (auto s = imsd::util::WholeSeconds(v)) crlfKeepalive_ = *s;
+            else Log(std::format("CRLF_KEEPALIVE={} is not a whole number of seconds; no CRLF keepalive", v));
+        }
         mediaBin_ = ResolveMediaBin();
         // CODECS: restrict + reorder the codecs we offer and accept (bench
         // knob — a gateway that transcodes every caller up to AMR-WB never
@@ -1670,7 +1680,7 @@ public:
             MaybeReconnect();
             MaybeResubscribe();
             MaybeResendInvite();
-            if (!call_ && sip_.Alive() && Mono() - lastKa_ > 30) { sip_.SendKeepalive(); lastKa_ = Mono(); }
+            if (crlfKeepalive_ > 0 && !call_ && sip_.Alive() && Mono() - lastKa_ > crlfKeepalive_) { sip_.SendKeepalive(); lastKa_ = Mono(); }
             ReapMedia();
             if (call_ && call_->State() != imsd::engine::CallState::Active && Mono() > deadline_) {
                 Execute(call_->OnDeadline());
@@ -1773,6 +1783,7 @@ private:
 
     // config
     std::string pcscf_, dev_, outDir_, local_, mediaBin_;
+    long crlfKeepalive_ = 0;               // CRLF_KEEPALIVE=: seconds between pings on the idle TCP flow; 0: none
     std::vector<std::string> ealgOffer_;   // the ESP ciphers offered, in order
     // The P-CSCF a fresh registration goes to (PCSCF=, else the first of
     // PCSCF_DISCOVERED=) and the whole discovered list. pcscf_ is the one in
@@ -1935,6 +1946,7 @@ private:
         ctx_.ealgOffer = ealgOffer_;
         SetTransport(transport_);
         Log(std::format("SIP transport: {} ({})", TransportName(transport_), sipPolicy_));
+        if (crlfKeepalive_ > 0) Log(std::format("CRLF keepalive: every {} s on an idle TCP flow (CRLF_KEEPALIVE)", crlfKeepalive_));
         {
             std::string list;
             for (const std::string& e : ealgOffer_) list += (list.empty() ? "" : ", ") + e;
@@ -2660,8 +2672,8 @@ private:
     }
 
     // The protected client flow can die under us while the SA and the
-    // registration stay valid — a CSFB excursion resets it, the P-CSCF drops
-    // idle flows — which is exactly the state a daemon restart resumes from
+    // registration stay valid — a CSFB excursion resets it, a P-CSCF may drop
+    // an idle flow — which is exactly the state a daemon restart resumes from
     // (s51: "restart-to-recover"). Do what the restart does, in place:
     // reconnect the TCP leg over the existing SA and true-refresh. When that
     // keeps failing — the network refuses the refresh, or nothing answers —

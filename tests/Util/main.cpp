@@ -3,7 +3,7 @@
 
 // Imsd:Util unit tests — MD5 against the RFC 1321 test suite, base64/hex
 // decoding, host/port formatting, the RFC 5952 canonical IPv6 text and the
-// address-list parser, and the deterministic-seed RNG. MD5 and
+// address-list parser, a setting's count of seconds, and the deterministic-seed RNG. MD5 and
 // base64 are our own (the standard library ships neither) and the AKAv1-MD5
 // digest depends on them exactly, so these are pinned hard.
 import std;
@@ -134,6 +134,16 @@ int main() {
         Check(ParseAddressList("").empty(), "list: empty string");
         Check(ParseAddressList(" , ,").empty(), "list: blanks only");
         Check(ParseAddressList("2001:db8::1").size() == 1, "list: single entry, no rejected sink");
+    }
+
+    // ---- WholeSeconds: a setting that counts seconds (CRLF_KEEPALIVE=)
+    {
+        Check(WholeSeconds("30") == 30, "seconds: 30");
+        Check(WholeSeconds("0") == 0, "seconds: 0");
+        Check(WholeSeconds("0840") == 840, "seconds: leading zero");
+        Check(WholeSeconds("9876543210") == 9876543210L, "seconds: every digit, past an int");
+        for (std::string_view s : {"", " 30", "30 ", "30s", "-30", "+30", "30.5", "0x1e", "1e2", "nan", "inf", "thirty", "99999999999999999999"})
+            Check(!WholeSeconds(s), std::format("seconds: '{}' is no count of seconds", s));
     }
 
     if (Failures == 0) std::println("Util: all tests passed");

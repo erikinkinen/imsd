@@ -3,7 +3,8 @@
 
 /*
 Imsd:Util — small self-contained primitives the rest of the engine builds on:
-random SIP tokens, IPv6 detection + host/port formatting, the RFC 5952
+random SIP tokens, the whole seconds a setting names, IPv6 detection +
+host/port formatting, the RFC 5952
 canonical IPv6 text and the address-list parser, hex/base64 decoding, and MD5
 (RFC 1321). None of the standard library ships these last three, and
 the IMS AKAv1-MD5 digest (Imsd:Aka) needs MD5 over raw bytes plus base64 to
@@ -146,6 +147,18 @@ export namespace imsd::util {
             start = comma + 1;
         }
         return out;
+    }
+
+    // A setting that counts whole seconds (CRLF_KEEPALIVE=): decimal digits
+    // and nothing else. nullopt for anything else — a sign, a unit, a
+    // fraction, a blank, an empty value, a number too large for a long — so
+    // the caller can say the setting was not understood rather than take it
+    // for a number it is not.
+    inline std::optional<long> WholeSeconds(std::string_view s) {
+        if (s.empty() || !std::all_of(s.begin(), s.end(), [](char c) { return c >= '0' && c <= '9'; })) return std::nullopt;
+        long v = 0;
+        if (std::from_chars(s.data(), s.data() + s.size(), v).ec != std::errc{}) return std::nullopt;
+        return v;
     }
 
     // A random token of `n` chars over [a-z0-9] — SIP branch/tag/Call-ID

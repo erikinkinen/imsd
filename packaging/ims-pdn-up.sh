@@ -501,12 +501,29 @@ log "wrote /run/imsd.env: DEV=$IFACE LOCAL=$ADDR PCSCF_DISCOVERED=$DISCOVERED PC
 # the P-CSCF's TCP SYNs to the protected server port never reached the
 # listener, so terminating delivery failed and MT calls fell back to CS.
 # 45061/45062 = imsd's protected client/server ports (kPortUc/kPortUs).
+#
+# The ESP packet itself passes the chain first, before the kernel
+# decapsulates it. With no rule for it, the chain lets it in only as an
+# answer to a packet of ours ("ct state established": the connection
+# tracker's entry for a protocol it has no tracker of its own for, 600 s by
+# default), and drops a request the network starts later than that after
+# our last packet. ESP that no SA of ours matches is dropped by the kernel
+# behind the rule, and what an SA decapsulates passes the chain again.
+#
+# Each of the two has its own check: a ruleset that carries the port rules
+# under their comment (fp6-img's 01_imsd.nft) can lack the ESP rule. What
+# is inserted here is gone when the ruleset is next loaded from its files.
 # Best-effort: never fail the unit over a missing/foreign firewall.
 if nft list table inet filter >/dev/null 2>&1; then
     if ! nft list chain inet filter input | grep -q imsd-protected-ports; then
         nft insert rule inet filter input iifname "qmapmux*" tcp dport 45061-45062 accept comment '"imsd-protected-ports"' &&
         nft insert rule inet filter input iifname "qmapmux*" udp dport 45061-45062 accept comment '"imsd-protected-ports"' &&
         log "nftables: opened protected ports 45061-45062 on qmapmux*" ||
+        log "nftables: rule insert failed (continuing)"
+    fi
+    if ! nft list chain inet filter input | grep -q imsd-esp; then
+        nft insert rule inet filter input iifname "qmapmux*" meta l4proto esp accept comment '"imsd-esp"' &&
+        log "nftables: accepting ESP on qmapmux*" ||
         log "nftables: rule insert failed (continuing)"
     fi
 fi

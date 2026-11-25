@@ -635,6 +635,17 @@ public:
     // What was read and not yet dispatched goes with the flow: nothing
     // read from it can be answered once it is closed.
     void Close() { if (fd_ >= 0) { close(fd_); fd_ = -1; } alive_ = false; fb_ = {}; }
+    // Close without the FIN's exchange: the kernel drops the connection at
+    // once (after the peer's FIN with a reset in our FIN's place; where a
+    // reset or its own giving up has ended it, it sends nothing), so the
+    // same local port can connect to the same peer again in the same
+    // breath. A socket closed with Close() after the peer's FIN stays in the
+    // kernel's table until the peer has acknowledged ours, and a connect from
+    // its port meanwhile is refused (EADDRNOTAVAIL). For a dead flow only.
+    void Abort() {
+        if (fd_ >= 0) { linger l{1, 0}; setsockopt(fd_, SOL_SOCKET, SO_LINGER, &l, sizeof l); }
+        Close();
+    }
 private:
     // One read of the socket once poll(2) has named it: `m` is the message a
     // datagram held (UDP); on TCP the bytes go to the frame buffer. False
@@ -1658,6 +1669,7 @@ public:
             MaybeRefresh();
             MaybeReconnect();
             MaybeResubscribe();
+            MaybeResendInvite();
             if (!call_ && sip_.Alive() && Mono() - lastKa_ > 30) { sip_.SendKeepalive(); lastKa_ = Mono(); }
             ReapMedia();
             if (call_ && call_->State() != imsd::engine::CallState::Active && Mono() > deadline_) {
@@ -2662,6 +2674,30 @@ private:
         if (plan.at > Boot()) return;
         if (plan.step == imsd::engine::RegRecovery::Step::Fresh) FreshRecover();
         else ReconnectCycle();
+    }
+
+    // A client flow found dead under an outgoing call whose INVITE has had
+    // no response and no CANCEL (CallMachine::Unanswered) is reopened once
+    // per attempt and the INVITE sent again: a flow the network had
+    // forgotten is reset at the first bytes sent on it, and those may be a
+    // call's. No REGISTER goes first: the registration and its SAs stand
+    // (not where the network has ended the binding: RegRecovery's
+    // Reconnectable, and then nothing is reopened), and TS 33.203 7.1 has a
+    // UE that has no TCP connection towards the P-CSCF set one up before it
+    // sends a request. One connect, which waits 12 s for an answer; where
+    // it fails, and where the flow dies again under the resent INVITE, the
+    // call ends (CallMachine::OnFlowLost), and the recovery policy takes
+    // the flow up when the call is gone (MaybeReconnect).
+    void MaybeResendInvite() {
+        if (!call_ || sip_.Alive() || !call_->Unanswered()) return;
+        bool ok = false;
+        if (recovery_.Reconnectable() && call_->ResendDue()) {
+            Log(std::format("call {}: the client flow died before any response to the INVITE; reopening it", call_->Uni()));
+            sip_.Abort();
+            ok = sip_.Connect(local_, PortUc, pcscf_, portPs_, transport_, /*tries=*/1) && Execute(call_->OnFlowReopened());
+        }
+        if (!ok && call_ && !call_->Terminated()) Execute(call_->OnFlowLost());
+        MaybeDropCall();
     }
 
     // The policy's next step, as the journal line: what, and when.

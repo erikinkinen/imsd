@@ -420,8 +420,46 @@ export namespace imsd::engine {
             offer.codecs = codecs_;
             std::string sdp = imsd::sdp::BuildOffer(offer);
             std::vector<Action> a;
-            a.push_back(Send(imsd::msg::BuildInvite(ctx_, d_, sdp, precond_)));
+            inviteOut_ = imsd::msg::BuildInvite(ctx_, d_, sdp, precond_);
+            a.push_back(Send(inviteOut_));
             a.push_back(Deadline(InviteTimeout));
+            return a;
+        }
+
+        // The current outgoing attempt has sent its INVITE and has had no
+        // response to it, not a 100 either, and no CANCEL has followed it.
+        // The shell asks when it finds the client flow dead under a call: a
+        // flow the network had forgotten is reset at the first bytes sent
+        // on it, and those may be this INVITE.
+        bool Unanswered() const {
+            return state_ == CallState::Dialing && !inviteOut_.empty() && !answered_ && !cancelled_;
+        }
+        // … and the attempt has not been sent again yet.
+        bool ResendDue() const { return Unanswered() && !resent_; }
+
+        // The shell reopened the flow under an attempt whose resend is due:
+        // the same INVITE again, byte for byte (the same branch: RFC 3261
+        // 17.2.3 has a server that did receive the first match this one to
+        // its transaction), and the setup deadline from now. Once per
+        // attempt.
+        std::vector<Action> OnFlowReopened() {
+            std::vector<Action> a;
+            if (!ResendDue()) return a;
+            resent_ = true;
+            a.push_back(LogAct(std::format("call {}: the INVITE again over the reopened flow", uni_)));
+            a.push_back(Send(inviteOut_));
+            a.push_back(Deadline(InviteTimeout));
+            return a;
+        }
+
+        // The flow under an unanswered attempt is dead and stays so (it
+        // could not be reopened, or died again after the resend): the call
+        // ends here, an emergency call's first attempt too, with nothing to
+        // send a CANCEL on and no flow for a fallback attempt.
+        std::vector<Action> OnFlowLost() {
+            std::vector<Action> a;
+            if (!Unanswered()) return a;
+            Append(a, Finish("error", "the client flow died before any response to the INVITE"));
             return a;
         }
 
@@ -499,6 +537,7 @@ export namespace imsd::engine {
             AbsorbDialog(msg);
             auto st = imsd::sip::Status(msg);
             if (!st) return a;
+            answered_ = true;
             int code = *st;
             if (code > 100 && code < 200) {
                 if (state_ == CallState::Dialing) {
@@ -761,6 +800,12 @@ export namespace imsd::engine {
         bool sosTried_ = false;
         bool plainTried_ = false;
         bool userCancelled_ = false;   // CANCEL came from OnHangup, not a deadline
+        // The current outgoing attempt's INVITE as sent, whether any response
+        // to it has come, and whether it went out a second time over a
+        // reopened flow (OnFlowReopened).
+        std::string inviteOut_;
+        bool answered_ = false;
+        bool resent_ = false;
         std::set<std::string> pracked_;
         std::string answerSdp_;
         std::optional<int> dtmfPt_;    // the running leg's telephone-event pt, set at media start
@@ -781,15 +826,18 @@ export namespace imsd::engine {
             answerSdp_.clear();
             cancelled_ = false;
             userCancelled_ = false;
+            answered_ = false;
+            resent_ = false;
         }
 
         // The emergency fallback chain — where the next attempt (if any)
         // points. `msg` may be empty (deadline paths).
         //  - a sos INVITE that fails for any reason other than the user
-        //    hanging up is re-attempted as a plain INVITE of the dialled
-        //    digits: the pre-emergency-support behavior, so classification
-        //    can only improve on the status quo, never block a call the old
-        //    code would have placed.
+        //    hanging up, its own send failing at the Dial (Fail) or the
+        //    client flow lost under it (OnFlowLost: there is nothing to send
+        //    on) is re-attempted as a plain INVITE of the dialled digits: the
+        //    pre-emergency-support behavior, so classification can only improve
+        //    on the status quo, never block a call the old code would have placed.
         //  - a plain INVITE answered 380 Alternative Service whose body
         //    names emergency (TS 24.229 5.1.6: the network classified a
         //    number we didn't) is re-attempted as urn:service:sos. A 380

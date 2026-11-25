@@ -470,6 +470,55 @@ int main() {
         Check(m.Terminated(), "terminated on second timeout");
     }
 
+    // ---- the client flow dies before any response to the INVITE: the shell
+    //      reopens it and the same INVITE goes out again, once per attempt
+    {
+        imsd::util::Rng rng(16);
+        CallMachine m(c, rng, "ims-call-6b", "1233", 50004, false);
+        Check(!m.Unanswered() && !m.ResendDue(), "no INVITE sent yet: nothing to send again");
+        auto start = m.Start();
+        const Action* inv = Sent(start, "INVITE ");
+        Check(m.Unanswered() && m.ResendDue(), "an INVITE with no response: a resend is due");
+        auto again = m.OnFlowReopened();
+        const Action* inv2 = Sent(again, "INVITE ");
+        Check(inv && inv2 && inv2->text == inv->text, "the resent INVITE is the first one, byte for byte");
+        const Action* dl = Find(again, Action::Type::SetDeadline);
+        Check(dl && dl->seconds == imsd::engine::InviteTimeout, "the resend arms the setup deadline anew");
+        Check(m.State() == CallState::Dialing && !m.Terminated(), "still dialing after the resend");
+        Check(m.Unanswered() && !m.ResendDue(), "one resend per attempt");
+        Check(m.OnFlowReopened().empty(), "a second reopen sends nothing");
+        auto lost = m.OnFlowLost();
+        const Action* t = Find(lost, Action::Type::State);
+        Check(t && t->reason == "error" && m.Terminated(), "a flow that dies again ends the call with error");
+        Check(Has(lost, Action::Type::Deleted) && Sent(lost, "CANCEL ") == nullptr, "... deleted, and no CANCEL onto a dead flow");
+        Check(!m.Unanswered() && m.OnFlowLost().empty() && m.OnFlowReopened().empty(), "an ended call has nothing more to end or to send");
+    }
+
+    // ---- ... not once a response has come (a 100 is one), the user has hung
+    //      up or a deadline has cancelled the attempt, and never for an
+    //      incoming call
+    {
+        imsd::util::Rng rng(17);
+        CallMachine m(c, rng, "ims-call-6c", "1233", 50004, false);
+        m.Start();
+        m.OnInviteResponse(Final(m.CallId(), 100, "Trying"));
+        Check(!m.Unanswered() && !m.ResendDue(), "a 100 Trying is a response: no resend");
+        Check(m.OnFlowReopened().empty() && m.OnFlowLost().empty() && !m.Terminated(), "... and the flow's death is left to the deadline");
+        imsd::util::Rng rng2(18);
+        CallMachine n(c, rng2, "ims-call-6d", "1233", 50004, false);
+        n.Start();
+        n.OnHangup();
+        Check(!n.Unanswered() && n.OnFlowReopened().empty() && n.OnFlowLost().empty(), "an attempt the user cancelled is not sent again");
+        imsd::util::Rng rng3(19);
+        CallMachine o(c, rng3, "ims-call-6e", "1233", 50004, false);
+        o.Start();
+        o.OnDeadline();                              // ring timeout: CANCEL
+        Check(!o.Unanswered() && o.OnFlowReopened().empty() && o.OnFlowLost().empty(), "nor one a deadline cancelled");
+        imsd::util::Rng rng4(20);
+        CallMachine p(c, rng4, "ims-call-6f", IncomingInvite{MtInvite()}, 50004);
+        Check(!p.Unanswered() && p.OnFlowReopened().empty() && p.OnFlowLost().empty(), "an incoming call has no INVITE of ours to send again");
+    }
+
     // ================= incoming (terminating / UAS) =======================
 
     // ---- full accepted incoming call: INVITE -> 100+180, Accept -> 200 with
@@ -878,6 +927,31 @@ int main() {
         auto a2 = m.OnInviteResponse(R200(m.CallId()));
         Check(Has(a2, Action::Type::StartMedia), "fallback answer starts media");
         Check(m.State() == CallState::Active, "active on the fallback leg");
+    }
+
+    // ---- the emergency chain with a flow that dies: each attempt has a
+    //      resend of its own
+    {
+        imsd::util::Rng rng(44);
+        CallMachine m(c, rng, "ims-call-16b", "112", 50004, false, true);
+        auto start = m.Start();
+        auto again = m.OnFlowReopened();
+        const Action* sos = Sent(start, "INVITE ");
+        const Action* sos2 = Sent(again, "INVITE ");
+        Check(sos && sos2 && sos2->text == sos->text && sos2->text.starts_with("INVITE urn:service:sos "), "the sos INVITE again over a reopened flow");
+        auto a = m.OnInviteResponse(Final(m.CallId(), 500, "Server Internal Error"));
+        const Action* plain = Sent(a, "INVITE ");
+        Check(plain && plain->text.starts_with("INVITE sip:112;phone-context="), "the fallback follows a resent sos attempt as it follows a first one");
+        Check(m.Unanswered() && m.ResendDue(), "the fallback attempt has a resend of its own");
+        auto again2 = m.OnFlowReopened();
+        const Action* plain2 = Sent(again2, "INVITE ");
+        Check(plain && plain2 && plain2->text == plain->text, "... of the fallback's INVITE");
+        imsd::util::Rng rng2(45);
+        CallMachine n(c, rng2, "ims-call-16c", "112", 50004, false, true);
+        n.Start();
+        auto lost = n.OnFlowLost();
+        const Action* t = Find(lost, Action::Type::State);
+        Check(t && t->reason == "error" && n.Terminated() && Sent(lost, "INVITE ") == nullptr, "a sos attempt whose flow is lost ends there: no fallback INVITE onto a dead flow");
     }
 
     // ---- chain exhausted: the fallback leg's final terminates, no 3rd try

@@ -2544,6 +2544,15 @@ private:
         do spiUs = rng_.UInt(0x10000, 0xFFFFFFF); while (spiUs == reg_.spiUc || spiUs == reg_.spiUs || spiUs == spiUc);
         std::string reg = imsd::msg::BuildRegisterProtected(ctx_, callid, ftag, rng_.Token(16), cseq, spiUc, spiUs, auth, PortUcNext);
         if (!sip_.Send(reg)) throw std::runtime_error("send re-REGISTER failed");
+        // Sent, the number is used, whatever comes back: the next REGISTER
+        // on this Call-ID carries a higher one (RFC 3261 10.2), where a
+        // registrar that took this one and whose answer did not arrive
+        // refuses the same number (10.3 step 7; KPN answered 482 Loop
+        // Detected where, by 1.2.4's code, two re-REGISTERs carried an
+        // unanswered refresh's: the dev phone, 2026-11-25). After a restart
+        // too: the state file has the number before the answer is waited for.
+        reg_.cseq = cseq;
+        PersistState(reg_, route_, ppi_, ctx_.aor, ctx_.transport, pcscf_);
         std::string m = AwaitFinal(callid, cseq, "re-REGISTER");
         auto st = imsd::sip::Status(m);
         if (st == 200) return {m, cseq};

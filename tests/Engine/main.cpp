@@ -20,7 +20,9 @@
 // fresh backoffs, the throttle schedule, Retry-After, which waits a Dial
 // may cut short, when the old registration counts as gone, the holds a
 // restart takes over (Holds/Restore), and a binding the network terminated
-// (OnBindingTerminated). Then SMS over IP: the status-report book
+// (OnBindingTerminated). Then WakeAt, when the phone has to be awake for
+// imsd, and the policy's wake after a local wait (WakeTime). Then SMS
+// over IP: the status-report book
 // (StatusReportBook with SameRecipient — a word for the whole message: a two-segment
 // message delivered with its last segment, a permanent failure the last
 // word, pending kept, another recipient no match, a reused TP-MR, a
@@ -1394,6 +1396,129 @@ int main() {
             u.OnDial();
             Check(freshAt(u, 1000, 1000 + 21 * 60), "…a Dial changes nothing");
         }
+    }
+
+    // ---- WakeAt: when the phone has to be awake for imsd (the shell arms
+    // its wake alarm from it). The clock is ours: seconds.
+    {
+        Check(WakeAt(1000, true, true, 2800, 0, true, 1005) == 1000, "busy (a call, a text in flight): now, the phone is to stay awake");
+        Check(WakeAt(1000, true, false, 0, 0, false, 0) == 1000, "…also where no registration stands (an emergency call)");
+        Check(WakeAt(1000, false, true, 2800, 0, false, 0) == 2800, "a registration on a live flow: the refresh's due time");
+        Check(WakeAt(1000, false, true, 2800, 0, true, 1005) == 2800, "…whatever the recovery policy names meanwhile");
+        Check(WakeAt(1000, false, true, 990, 0, false, 0) == 990, "a refresh that is due: its time, which has come");
+        Check(WakeAt(1000, false, true, 2800, 1300, false, 0) == 1300, "the reg-event subscription's renewal where it comes before the refresh");
+        Check(WakeAt(1000, false, true, 2800, 600400, false, 0) == 2800, "…and the refresh where the renewal is far off");
+        Check(WakeAt(1000, false, false, 2800, 1300, true, 1005) == 1005, "a dead flow under a registration: the recovery's next step");
+        Check(WakeAt(1000, false, false, 2800, 0, true, 0) == 1000, "a step the policy says is due now (its 0): now, not no alarm");
+        Check(WakeAt(1000, false, false, 2800, 0, true, 400) == 1000, "…and one whose time has passed");
+        Check(WakeAt(1000, false, false, 2800, 0, false, 1005) == 0, "no flow and nothing to recover: no alarm");
+        RegRecovery w;
+        w.OldGone(); w.OnFreshFailure(1000, RegRecovery::Failure::Throttled);
+        Check(WakeAt(1000, false, false, 0, 0, true, w.WakeTime(1000)) == 1000 + 21 * 60, "a throttled fresh registration: the alarm at the schedule's end, 21 min on");
+    }
+
+    // ---- RegRecovery: the wake after a local wait. Awake, the next look is
+    // LocalRetry on; a sleeping phone is woken for it after as long again as
+    // that kind of wait has lasted (no packet service: since the modem's
+    // first such word since the network last answered; a connect the kernel
+    // refused: since its first refusal since the modem was last without
+    // service or the network last answered, whichever came later), within
+    // LocalWakeMin and Max. A counted step is woken for at the policy's own
+    // time.
+    {
+        using L = RegRecovery::Local;
+        using F = RegRecovery::Failure;
+        RegRecovery g;
+        Check(!g.LocalLook() && g.WakeTime(1000) == 0, "nothing waits: the step's own time (due now)");
+        {
+            RegRecovery o;
+            o.OnLocalRefusal(1000, L::NoService); o.OnLocalRefusal(1600, L::NoService);
+            Check(o.WakeTime(1600) == 1600 + 600, "600 s into a gap: the slower look, 600 s on");
+            o.OldGone();
+            Check(!o.LocalLook() && o.WakeTime(1600) == o.Next(1600).at, "the old registration written off meanwhile: a verdict, the wake at the policy's own time");
+        }
+        g.OnLocalRefusal(1000, L::NoService);
+        Check(g.LocalLook() && g.Next(1000).at == 1000 + RegRecovery::LocalRetry, "a local wait: looked at again LocalRetry on");
+        Check(g.WakeTime(1000) == 1000 + 10, "…a sleeping phone woken for it 10 s on, the floor (LocalWakeMin)");
+        g.OnLocalRefusal(1005, L::NoService); g.OnLocalRefusal(1010, L::NoService);
+        Check(g.WakeTime(1010) == 1010 + RegRecovery::LocalWakeMin, "looks while awake push the wake on, the floor standing");
+        g.OnLocalRefusal(1012, L::NoService);
+        Check(g.WakeTime(1012) == 1012 + 12, "12 s into the gap: woken after 12 s more");
+        g.OnLocalRefusal(1200, L::NoService);
+        Check(g.WakeTime(1200) == 1200 + 200, "200 s into the gap: woken after 200 s more");
+        g.OnLocalRefusal(4000, L::NoService);
+        Check(g.WakeTime(4000) == 4000 + 900, "a long gap: every 15 min, the ceiling (LocalWakeMax)");
+        Check(g.Next(4000).at == 4000 + RegRecovery::LocalRetry, "…the awake pace as it was");
+        // the modem has service again and the kernel refuses the connect (the old flow's 4-tuple): looked at soon
+        g.OnLocalRefusal(4100, L::Kernel);
+        Check(g.WakeTime(4100) == 4100 + RegRecovery::LocalWakeMin, "the first connect the kernel refuses after the gap: woken LocalWakeMin on");
+        g.OnLocalRefusal(4130, L::Kernel);
+        Check(g.WakeTime(4130) == 4130 + 30, "…30 s of such refusals: 30 s more");
+        // the modem's word alternates: the gap's pace does not start over, the kernel's does at each return
+        g.OnLocalRefusal(4200, L::NoService);
+        Check(g.WakeTime(4200) == 4200 + RegRecovery::LocalWakeMax, "no service again: the gap's count goes on from its first word, at the ceiling by now");
+        g.OnLocalRefusal(5000, L::Kernel);
+        Check(g.WakeTime(5000) == 5000 + RegRecovery::LocalWakeMin, "the kernel's refusal after it: counted from this one, not from before the gap");
+        g.OnLocalRefusal(5100, L::NoService);
+        Check(g.WakeTime(5100) == 5100 + RegRecovery::LocalWakeMax, "…and no service again: the gap's pace still");
+        // a counted step is woken for at its own time, and the gap's count stands through a silent one
+        RegRecovery a = g; a.OnReconnectFailure(5110, F::Silent);
+        Check(!a.LocalLook() && a.WakeTime(5110) == a.Next(5110).at && a.Next(5110).at == 5110 + RegRecovery::ReconnectDelayMin, "a silent cycle: the policy's own time, not the gap's pace");
+        a.OnLocalRefusal(5200, L::NoService);
+        Check(a.WakeTime(5200) == 5200 + RegRecovery::LocalWakeMax, "…no service after it: the gap's pace goes on where it was");
+        RegRecovery b = g; b.OnFreshFailure(5110, F::Silent);
+        Check(!b.LocalLook() && b.WakeTime(5110) == b.Next(5110).at, "a silent fresh attempt: the policy's own time");
+        b.OnLocalRefusal(5200, L::NoService);
+        Check(b.WakeTime(5200) == 5200 + RegRecovery::LocalWakeMax, "…and the gap's pace after it");
+        // the network's answer starts both counts over
+        RegRecovery r = g; r.OnReconnectFailure(5110, F::Refused);
+        Check(!r.LocalLook() && r.WakeTime(5110) == r.Next(5110).at, "a refusal: the policy's own time");
+        r.OnLocalRefusal(5300, L::NoService);
+        Check(r.WakeTime(5300) == 5300 + RegRecovery::LocalWakeMin, "…and a gap after the network's answer starts at the floor");
+        RegRecovery th = g; th.OnFreshFailure(5110, F::Throttled); th.OldGone(); th.OnLocalRefusal(5300, L::NoService);
+        Check(th.Next(5300).at == 5110 + 21 * 60 && th.WakeTime(5300) == 5110 + 21 * 60, "a throttle with the old registration written off: the look after it woken for at the schedule's end, which is later than the look's floor");
+        RegRecovery tr = g; tr.OnFreshFailure(5110, F::Throttled); tr.OnLocalRefusal(5300, L::NoService);
+        Check(tr.WakeTime(5300) == 5300 + 10, "a throttle is the network's answer too: a gap after it starts at the floor");
+        RegRecovery tf = g; tf.OnFreshFailure(5110, F::Refused); tf.OnLocalRefusal(5300, L::NoService);
+        Check(tf.WakeTime(5300) == 5300 + 10, "…and so is a refused fresh attempt");
+        RegRecovery c = g; c.OnBindingTerminated(5110, "expired");
+        Check(!c.LocalLook(), "a terminated binding: a counted step");
+        c.OnLocalRefusal(5300, L::NoService);
+        Check(c.WakeTime(5300) == 5300 + 10, "…and the network's word: a gap after it starts at the floor");
+        RegRecovery d = g; d.OnSuccess();
+        Check(!d.LocalLook() && d.WakeTime(5110) == 0, "a success: everything over");
+        d.OnLocalRefusal(5200, L::NoService);
+        Check(d.WakeTime(5200) == 5200 + 10, "…the gap's count too: a gap after it starts at the floor");
+        RegRecovery kq; kq.OnLocalRefusal(2000, L::Kernel); kq.OnLocalRefusal(2400, L::Kernel);
+        Check(kq.WakeTime(2400) == 2400 + 400, "400 s of the kernel's refusals: 400 s more");
+        RegRecovery n = kq; n.OnNetworkAnswered(); n.OnLocalRefusal(2410, L::Kernel);
+        Check(n.WakeTime(2410) == 2410 + RegRecovery::LocalWakeMin, "an answered connect, then the kernel's refusal: the floor again");
+        RegRecovery n2 = kq; n2.OnLocalRefusal(2410, L::Kernel);
+        Check(n2.WakeTime(2410) == 2410 + 410, "…where without the answer the count had gone on");
+        // …and the kernel's count at each of the policy's own: 800 s of refusals would be woken for 800 s on
+        RegRecovery kr = kq; kr.OnReconnectFailure(2405, F::Refused); kr.OnLocalRefusal(2800, L::Kernel);
+        Check(kr.WakeTime(2800) == 2800 + 10, "a refused reconnect starts the kernel's count over too");
+        RegRecovery kt = kq; kt.OnFreshFailure(2405, F::Throttled); kt.OnLocalRefusal(2800, L::Kernel);
+        Check(kt.WakeTime(2800) == 2800 + 10, "…a throttled fresh attempt");
+        RegRecovery kf = kq; kf.OnFreshFailure(2405, F::Refused); kf.OnLocalRefusal(2800, L::Kernel);
+        Check(kf.WakeTime(2800) == 2800 + 10, "…a refused one");
+        RegRecovery kc = kq; kc.OnBindingTerminated(2405, "expired"); kc.OnLocalRefusal(2800, L::Kernel);
+        Check(kc.WakeTime(2800) == 2800 + 10, "…a terminated binding");
+        RegRecovery ks = kq; ks.OnSuccess(); ks.OnLocalRefusal(2800, L::Kernel);
+        Check(ks.WakeTime(2800) == 2800 + 10, "…and a success");
+        RegRecovery kn = kq; kn.OnReconnectFailure(2405, F::Silent); kn.OnLocalRefusal(2800, L::Kernel);
+        Check(kn.WakeTime(2800) == 2800 + 800, "…and not a silent cycle: 800 s of refusals, 800 s more");
+        RegRecovery kb = kq; kb.OnFreshFailure(2405, F::Silent); kb.OnLocalRefusal(2800, L::Kernel);
+        Check(kb.WakeTime(2800) == 2800 + 800, "…nor a silent fresh attempt");
+        RegRecovery gq = g; gq.OnNetworkAnswered(); gq.OnLocalRefusal(5200, L::NoService);
+        Check(gq.WakeTime(5200) == 5200 + RegRecovery::LocalWakeMin, "an answer, then a gap: the floor, where without it the gap's count was at its ceiling");
+        // a hold the network set outlasts the look's pace
+        RegRecovery h; h.OnReconnectFailure(1000, F::Refused, 600); h.OnLocalRefusal(1100, L::NoService);
+        Check(h.Next(1100).at == 1600 && h.WakeTime(1100) == 1600, "a hold that outlasts the look's pace: woken for at the hold's end, not 10 s on");
+        RegRecovery k; k.OnLocalRefusal(1000);
+        Check(k.WakeTime(1000) == 1000 + RegRecovery::LocalWakeMin, "a refusal with no kind named and no gap before it: the floor");
+        RegRecovery kd; kd.OnLocalRefusal(1000, L::NoService); kd.OnLocalRefusal(1600);
+        Check(kd.WakeTime(1600) == 1600 + 10, "…and it is the kernel's (the default kind): 600 s into a gap its own count starts, at the floor");
     }
 
     // ---- SMS over IP: SmsOutbound and OnSmsMessage (TS 24.341) ----------

@@ -3,8 +3,8 @@
 
 /*
 Imsd:Engine — the daemon's decisions as pure reducers: the call state
-machine (CallMachine), the registration recovery policy (RegRecovery,
-its own section below) and SMS over IP's (the last paragraph here).
+machine (CallMachine), the registration recovery policy (RegRecovery, its own section below), when the phone has
+to be awake for imsd (WakeAt, with the policy's WakeTime after a local wait) and SMS over IP's (the last paragraph here).
 
 A CallMachine owns one call's SIP dialog, outgoing or incoming. It never
 touches a socket, a clock, or a subprocess: each event (the INVITE's
@@ -76,8 +76,8 @@ export namespace imsd::engine {
     // ---- registration recovery policy ---------------------------------
     //
     // What the daemon does when the registration stops working after
-    // bring-up, as a pure reducer: the shell supplies the clock and the
-    // network, this decides the next step and how long to wait for it. Two
+    // bring-up, as a pure reducer: the shell supplies the clock, the network and (at a local wait) its kind, the
+    // kernel's refusal or the modem's word; this decides the next step, how long to wait for it and when a sleeping phone is woken for it. Two
     // kinds of failure reach it. A REFUSAL: the network answered a refresh
     // with a final other than 200 — a 401, re-authentication, included — or
     // a fresh registration's protected REGISTER with a final other than 200
@@ -131,9 +131,9 @@ export namespace imsd::engine {
     // refused or throttled fresh attempt, a terminated binding's probation
     // or its refusal schedule), which nothing cuts short — a
     // restart of the process neither: the shell keeps the holds (Holds)
-    // and hands them to the next one (Restore). The shell supplies the
-    // clock and the network; this holds the deadlines and names the next
-    // step (Next). Success resets everything.
+    // and hands them to the next one (Restore). The shell supplies the clock, what the network answered or did not and,
+    // at a local wait, its kind (the kernel's refusal, the modem's word); this holds the deadlines and each kind's count,
+    // and names the next step (Next) and when a sleeping phone is woken for it (WakeTime). Success resets everything.
     struct RegRecovery {
         enum class Failure { Refused, Silent, Throttled };
         enum class Step { Reconnect, Fresh };
@@ -160,6 +160,21 @@ export namespace imsd::engine {
         // untouched. Dev phone 2026-09-24: four such refusals in 26 s read
         // as two silent cycles cost a fresh registration into the throttle.
         static constexpr double LocalRetry = 5;
+        // That pace is for a phone that is awake. A sleeping phone is woken
+        // for a look that follows such a wait after as long again as that
+        // kind of wait has lasted, within these bounds: seldom in a
+        // coverage gap of hours (counted from the modem's first word of no
+        // service since the network last answered: a modem that alternates
+        // at the edge of coverage shortens nothing), soon at first where
+        // the kernel refuses a connect (counted from its first refusal
+        // since the modem was last without service or the network last
+        // answered, whichever came later: a 4-tuple it still holds clears
+        // in awake seconds, TIME_WAIT's 60). A step that follows no
+        // local wait is woken for at the policy's own time,
+        // whatever went before.
+        static constexpr double LocalWakeMin = 10;
+        static constexpr double LocalWakeMax = 900;
+        enum class Local { NoService, Kernel };
 
         int refusals = 0;
         int silentCycles = 0;
@@ -170,10 +185,14 @@ export namespace imsd::engine {
         bool fresh = false;         // the next registration attempt is a fresh one
         bool oldGone = false;       // the old registration is gone: nothing to reconnect over
         bool terminated = false;    // the network terminated our binding, and the policy has counted it
-        // the deadlines, on the shell's clock
+        // the deadlines and a local wait's state, on the shell's clock
         double backoffUntil = 0;    // self-imposed: no step before this; a Dial clears it
         double holdUntil = 0;       // the network's word for any attempt (a Retry-After on a refresh): nothing clears it
         double freshHoldUntil = 0;  // no fresh attempt before this (the schedule after a refused or throttled fresh attempt, a fresh Retry-After, probation, rejected/unregistered)
+        bool lastLocal = false;     // the step that waits follows a local wait, not a counted failure
+        double gapSince = 0;        // the modem's first word of no service since the network last answered (0: none)
+        double kernelSince = 0;     // the kernel's first refusal of a connect since the modem was last without service or the network last answered (0: none)
+        double localWakeAt = 0;     // when a sleeping phone is woken for the look after a local wait
 
         bool Fresh() const { return fresh; }
         bool Reconnectable() const { return !oldGone; }
@@ -213,7 +232,32 @@ export namespace imsd::engine {
             return {Step::Fresh, freshAt};
         }
 
-        void OnLocalRefusal(double now) { backoffUntil = now + LocalRetry; }
+        void OnLocalRefusal(double now, Local kind = Local::Kernel) {
+            backoffUntil = now + LocalRetry;
+            lastLocal = true;
+            double since;
+            if (kind == Local::NoService) {
+                if (gapSince == 0) gapSince = now;
+                kernelSince = 0;
+                since = gapSince;
+            } else {
+                if (kernelSince == 0) kernelSince = now;
+                since = kernelSince;
+            }
+            localWakeAt = now + std::clamp(now - since, LocalWakeMin, LocalWakeMax);
+        }
+        bool LocalLook() const { return lastLocal; }
+        // The network has answered (the shell's word: an answered TCP
+        // connect of the resume or of a reconnect, a response to a
+        // REGISTER): it is in reach, and both counts start over.
+        void OnNetworkAnswered() { gapSince = 0; kernelSince = 0; }
+        // When a sleeping phone is to be awake for the next step: the
+        // step's own time, and after a local wait the slower look's, never
+        // before the step's own (a hold the network set).
+        double WakeTime(double now) const {
+            double at = Next(now).at;
+            return lastLocal ? std::max(at, localWakeAt) : at;
+        }
 
         // A refused keepalive refresh, or a failed reconnect + refresh
         // cycle; `status` is the refusal's. The backoff paces the next step;
@@ -223,6 +267,8 @@ export namespace imsd::engine {
         // registration is due says the old registration is gone (KPN drops
         // it the moment an initial REGISTER arrives, throttled or not).
         void OnReconnectFailure(double now, Failure f, long retryAfter = 0, int status = 0) {
+            lastLocal = false;   // a counted step waits now: woken for at its own time
+            if (f == Failure::Refused) OnNetworkAnswered();   // silence is no answer: the gap's count stands
             if (retryAfter > 0) holdUntil = std::max(holdUntil, now + static_cast<double>(std::min(retryAfter, RetryAfterMax)));
             // A cycle over a registration already known gone — the network
             // terminated the binding while the cycle waited for its final —
@@ -246,6 +292,8 @@ export namespace imsd::engine {
         // it off 30 s → 10 min. A reconnect over the old SA meanwhile waits
         // at least the reconnect backoff.
         void OnFreshFailure(double now, Failure f, long retryAfter = 0, bool saReplaced = false) {
+            lastLocal = false;
+            if (f != Failure::Silent) OnNetworkAnswered();
             freshAttempts++;
             fresh = true;
             if (saReplaced) oldGone = true;
@@ -271,6 +319,8 @@ export namespace imsd::engine {
         // reg-event dialog of the account carries it, a NOTIFY may be
         // retransmitted), and never shortens a hold already running.
         void OnBindingTerminated(double now, std::string_view event, long retryAfter = 0) {
+            lastLocal = false;
+            OnNetworkAnswered();
             bool reported = terminated;
             terminated = true;
             oldGone = true;
@@ -289,13 +339,31 @@ export namespace imsd::engine {
 
         // The stored registration is not there to reconnect over (a resume
         // that failed at bring-up found its SAs unusable, or there are none).
-        void OldGone() { oldGone = true; fresh = true; }
+        void OldGone() { oldGone = true; fresh = true; lastLocal = false; }
 
         // A user's Dial cuts the backoff short, never the network's word.
         void OnDial() { backoffUntil = 0; }
 
         void OnSuccess() { *this = RegRecovery{}; }
     };
+
+    // When the phone has to be awake for imsd, on the shell's clock (0:
+    // never): what the shell arms its wake alarm from. A time that is not
+    // later than now says the phone is to stay awake. The shell's loop arms the alarm for the time, and WakeHold
+    // ahead where the time is nearer than that: under an alarm that near the kernel refuses a suspend that reaches
+    // its check in time (the shell has the turns that arm it and what that takes). While imsd is busy with
+    // what counts awake seconds in its waits (a call, a text in flight) that
+    // is now. With a registration on a live flow it is the refresh's due
+    // time, or the reg-event subscription's renewal where that comes first
+    // (renewalDue 0: none is due). Without one it is the recovery policy's
+    // word (RegRecovery::WakeTime) where the shell has a step to run, a dead
+    // flow under a registration: a step that is due is now, whatever the
+    // policy's clock value for "now". And none where nothing waits to be done.
+    constexpr double WakeAt(double now, bool busy, bool liveFlow, double refreshDue, double renewalDue, bool recovering, double recoveryAt) {
+        if (busy) return now;
+        if (liveFlow) return renewalDue > 0 ? std::min(refreshDue, renewalDue) : refreshDue;
+        return recovering ? std::max(recoveryAt, now) : 0;
+    }
 
     // Parsed SDP answer needed to bring up the media leg. `codec` is one of
     // imsd-media's: "AMR-WB", "AMR", "PCMA", "PCMU" (empty = none we play).

@@ -19,7 +19,9 @@
 // CS fallback (observed live 2026-07-20); and the REGISTERs' Security-Client
 // carries the default offer's two mechanisms, where the Python stack offered
 // one cipher. The two REGISTERs once more on an identity an ISIM holds: the
-// pinned ones with the card's names in place of the derived ones. Then the
+// pinned ones with the card's names in place of the derived ones. The INVITE,
+// its CANCEL and its ACKs once more for a dialog with another sequence number,
+// session interval and Min-SE than the pinned 1, 1800 and 90. Then the
 // SMS over IP shapes: the
 // +g.3gpp.smsip Contact tag behind Context::smsOverIp, the MESSAGE carrying
 // an RP-DATA to the service centre and the one carrying an RP-ACK to the
@@ -445,6 +447,20 @@ int main() {
         Check(ack.contains("branch=z9hG4bKib9;rport\r\n"), "non-2xx ACK INVITE branch");
         Check(ack.contains(std::format("Route: {}\r\n", c.route)), "non-2xx ACK registration route");
         Check(ack.contains("To: <sip:x@y>;tag=z\r\n"), "non-2xx ACK echoes response To");
+    }
+    {
+        // The INVITE's sequence number, session interval and Min-SE are the
+        // dialog's (1, 1800 and 90 in the pinned INVITE above), and its CANCEL
+        // and both ACKs carry the INVITE's number.
+        Dialog d;
+        d.ruri = "sip:x@y"; d.callid = "CID"; d.itag = "it"; d.invBranch = "ib9";
+        d.invCseq = 2; d.sessionExpires = 3600; d.minSe = 2400;
+        std::string inv = BuildInvite(c, d, "v=0\r\n", false);
+        Check(inv.contains("\r\nCSeq: 2 INVITE\r\n"), "INVITE carries the dialog's sequence number");
+        Check(inv.contains("\r\nSession-Expires: 3600;refresher=uac\r\nMin-SE: 2400\r\n"), "INVITE carries the dialog's session interval and Min-SE");
+        Check(BuildCancel(c, d).contains("\r\nCSeq: 2 CANCEL\r\n"), "CANCEL copies the INVITE's number");
+        Check(BuildAckNon2xx(c, d, "<sip:x@y>;tag=z").contains("\r\nCSeq: 2 ACK\r\n"), "non-2xx ACK copies the INVITE's number");
+        Check(BuildAck2xx(c, d, "ab", "<sip:x@y>;tag=z").contains("\r\nCSeq: 2 ACK\r\n"), "2xx ACK copies the INVITE's number");
     }
 
     // ---- 200 OK response echoes the request's dialog headers, in order

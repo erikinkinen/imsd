@@ -358,7 +358,9 @@ What the suites pin:
   variants (a Security-Client for another offer among them; the two
   REGISTERs of an identity an ISIM holds, byte for byte the pinned ones
   with the card's names for the derived ones, and `RuriFor` at an
-  ISIM's home domain), the in-dialog
+  ISIM's home domain; the INVITE, its CANCEL and its two ACKs for a dialog
+  whose sequence number, session interval and `Min-SE` are not 1, 1800
+  and 90), the in-dialog
   requests, the ACKs, the CANCEL and
   `BuildResponse200` by their lines, `BuildInviteResponse` by the lines of
   one 180 and by a 486 without a Record-Route (`tests/Engine` checks the

@@ -617,7 +617,7 @@ export namespace imsd::engine {
                 if (rseq && require.contains("100rel") && !pracked_.contains(std::string(*rseq))) {
                     pracked_.insert(std::string(*rseq));
                     std::array<std::string, 1> extra = {
-                        std::format("RAck: {} 1 INVITE", *rseq)};
+                        std::format("RAck: {} {} INVITE", *rseq, d_.invCseq)};
                     a.push_back(Send(imsd::msg::BuildInDialog(ctx_, d_, "PRACK", nextCseq_, rng_.Token(20), extra)));
                     nextCseq_++;
                 }

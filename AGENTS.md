@@ -625,9 +625,10 @@ Rules:
   under the standing registration's names) and fresh registrations before
   which an ISIM that gave none at the bring-up is read again: giving its
   identity at the first, or none again at the first and its identity at
-  the second. The reads' commands ran on two reporters' cards in the
-  journal's probe, §13; this daemon has sent no network a REGISTER with
-  names it read from an ISIM, and no real ISIM an AUTHENTICATE); a
+  the second. On real cards: the reads' commands ran on two reporters'
+  cards in the journal's probe, and a reporter's journal has this daemon
+  read the US card's ISIM, register under its names on AT&T's network
+  and refresh that registration, with no `AKA:` line (§13)); a
   Security-Server list `PersistState` writes empty (one with
   a quote, a backslash or a newline — neither KPN's nor O2's list has
   one; the resume of such a file ran with a hand-edited empty key,
@@ -3629,8 +3630,17 @@ the related code.
   (2026-11-09: a journal has the answer in the second the REGISTER was
   sent, a dump of such an answer has no Reason, Warning or Retry-After) —
   what TS 24.229 5.3.1.3 has an I-CSCF answer
-  when the HSS lookup "cannot be completed"; this daemon has not sent
-  that network the card's own names.
+  when the HSS lookup "cannot be completed". Under the card's own names
+  imsd registered on that network (the reporter's phone, 2026-11-25, imsd
+  1.2.4 by the reporter's word; the fp6 journal's `2026-12-01-min-se-retry`
+  capture): the `identity:` line with the three names above; a
+  `Security-Server` of one `ipsec-3gpp` mechanism (`hmac-sha-1-96`,
+  `aes-cbc`) to the two-cipher offer; `REGISTERED (fresh)` in the second
+  after `FRESH registration`, and no `AKA:` line; a 200 without a
+  Service-Route, with a `tel:` P-Associated-URI and a `sip:` one at
+  `one.att.net`, and a binding of `expires=2112`; two refreshes within
+  the hour. Each of the five calls placed in that boot ended `INVITE
+  final 422`.
 - **A folded `WWW-Authenticate`** — the 401 to the unprotected REGISTER
   came with its `WWW-Authenticate` over four lines on KPN (2026-07-18)
   and on Odido (2026-07-13), the nonce on the second (RFC 3261 7.3.1; one

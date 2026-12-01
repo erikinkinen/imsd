@@ -2875,8 +2875,7 @@ private:
     // 7.1.2) and the IMS AKA context of an ISIM (TS 31.103 7.1.2), and both
     // answer RES, CK and IK under tag DB.
     // An ISIM that gives no result is not the end of the attempt: the same
-    // card's USIM is asked, where 1.2.2 sent every challenge —
-    // no AKA in a real ISIM has run on this code (AGENTS.md §5).
+    // card's USIM is asked, where 1.2.2 sent every challenge.
     std::optional<imsd::aka::AkaResult> Authenticate(std::span<const std::uint8_t> rand16, std::span<const std::uint8_t> autn16) {
         std::string what;
         auto result = AkaIn(reg_.aid, rand16, autn16, what);

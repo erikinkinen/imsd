@@ -2957,8 +2957,9 @@ private:
     }
 
     // A client flow found dead under an outgoing call whose INVITE has had
-    // no response and no CANCEL (CallMachine::Unanswered) is reopened once
-    // per attempt and the INVITE sent again: a flow the network had
+    // no response and no CANCEL (CallMachine::Unanswered) is reopened, once
+    // for each INVITE the call sends, and that INVITE sent again: a flow the
+    // network had
     // forgotten is reset at the first bytes sent on it, and those may be a
     // call's. No REGISTER goes first: the registration and its SAs stand
     // (not where the network has ended the binding: RegRecovery's

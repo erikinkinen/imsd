@@ -4,7 +4,9 @@
 // Imsd:Engine unit tests — the call state machine driven through recorded
 // network dialogs. Outgoing: reliable-18x PRACK, 2xx ACK + media start,
 // media-plane far-end hangup, local hang-up (CANCEL before answer, BYE
-// after), the CANCEL/answer race, and busy/error finals. Incoming: 100+180
+// after), the CANCEL/answer race, busy/error finals, and an INVITE refused
+// 422 sent again with the Min-SE the refusal names (the same call, the next
+// sequence number; when it is not sent again). Incoming: 100+180
 // on the INVITE (reliable when the caller requires 100rel), Accept -> 200
 // with the SDP answer at the offer's payload types + media, ACK silence,
 // reject -> 486, remote CANCEL -> 200+487, unusable offer -> 488 (naming
@@ -96,8 +98,9 @@ namespace {
         return nullptr;
     }
 
-    // Build a response with the machine's own Call-ID (so dialog matching in a
-    // real shell would hold; the reducer itself doesn't re-check).
+    // Build a response with the machine's own Call-ID and its INVITE's first
+    // sequence number: the shell matches the Call-ID and the method, the
+    // reducer the transaction (Cseq below gives a response another number).
     std::string R183(std::string_view callid) {
         return std::format(
             "SIP/2.0 183 Session Progress\r\n"
@@ -152,6 +155,30 @@ namespace {
             "To: <sip:1233@ims>;tag=remote7\r\n"
             "Call-ID: {}\r\nCSeq: 1 INVITE\r\nContent-Length: 0\r\n\r\n",
             code, text, callid);
+    }
+
+    // A 422 to the INVITE numbered `cseq`; `minSe` is its Min-SE header's
+    // value, empty for a 422 without the header.
+    std::string R422(std::string_view callid, int cseq, std::string_view minSe) {
+        return std::format(
+            "SIP/2.0 422 Session Interval Too Small\r\n"
+            "Via: SIP/2.0/TCP [2001:db8::db43]:45061;branch=z9hG4bKx\r\n"
+            "From: <sip:001010123456789@ims.mnc001.mcc001.3gppnetwork.org>;tag=it\r\n"
+            "To: <sip:1233@ims>;tag=refused1\r\n"
+            "Call-ID: {}\r\nCSeq: {} INVITE\r\n{}Content-Length: 0\r\n\r\n",
+            callid, cseq, minSe.empty() ? std::string() : std::format("Min-SE: {}\r\n", minSe));
+    }
+    // One of the responses above as an answer to the INVITE numbered `n`.
+    std::string Cseq(std::string msg, int n) {
+        const std::string_view one = "CSeq: 1 INVITE\r\n";
+        msg.replace(msg.find(one), one.size(), std::format("CSeq: {} INVITE\r\n", n));
+        return msg;
+    }
+    // The Log action whose text holds `part`.
+    const Action* Logged(const std::vector<Action>& a, std::string_view part) {
+        for (const auto& x : a)
+            if (x.type == Action::Type::Log && x.text.contains(part)) return &x;
+        return nullptr;
     }
 
     // First SendResponse whose text starts with `prefix`.
@@ -473,7 +500,7 @@ int main() {
     }
 
     // ---- the client flow dies before any response to the INVITE: the shell
-    //      reopens it and the same INVITE goes out again, once per attempt
+    //      reopens it and the same INVITE goes out again, once per INVITE
     {
         imsd::util::Rng rng(16);
         CallMachine m(c, rng, "ims-call-6b", "1233", 50004, false);
@@ -487,7 +514,7 @@ int main() {
         const Action* dl = Find(again, Action::Type::SetDeadline);
         Check(dl && dl->seconds == imsd::engine::InviteTimeout, "the resend arms the setup deadline anew");
         Check(m.State() == CallState::Dialing && !m.Terminated(), "still dialing after the resend");
-        Check(m.Unanswered() && !m.ResendDue(), "one resend per attempt");
+        Check(m.Unanswered() && !m.ResendDue(), "one resend per INVITE");
         Check(m.OnFlowReopened().empty(), "a second reopen sends nothing");
         auto lost = m.OnFlowLost();
         const Action* t = Find(lost, Action::Type::State);
@@ -967,6 +994,248 @@ int main() {
         const Action* t = Find(a, Action::Type::State);
         Check(t && t->reason == "refused-or-busy", "fallback final keeps its own reason");
         Check(m.Terminated(), "terminated when the chain is exhausted");
+    }
+
+    // ---- a 422 that names a larger Min-SE: the INVITE again in the same
+    //      call (RFC 4028 7.3, 7.4; TS 24.229 5.1.2A.1.1), then answered
+    {
+        imsd::util::Rng rng(61);
+        CallMachine m(c, rng, "ims-call-40", "1233", 50004, false);
+        auto start = m.Start();
+        const Action* inv1 = Sent(start, "INVITE ");
+        Check(inv1 && inv1->text.contains("\r\nCSeq: 1 INVITE\r\n") && inv1->text.contains("\r\nSession-Expires: 1800;refresher=uac\r\nMin-SE: 90\r\n"), "the first INVITE asks for 1800 s with a Min-SE of 90");
+        const std::string id = m.CallId();
+        m.OnInviteResponse(Final(id, 100, "Trying"));
+        auto a = m.OnInviteResponse(R422(id, 1, "3600"));
+        const Action* ack = Sent(a, "ACK ");
+        Check(ack && ack->text.contains("\r\nCSeq: 1 ACK\r\n") && ack->text.contains("\r\nTo: <sip:1233@ims>;tag=refused1\r\n"), "the 422 is ACKed in its own transaction, with its To");
+        Check(ack && inv1 && imsd::sip::Header(ack->text, "Via") == imsd::sip::Header(inv1->text, "Via"), "... over the refused INVITE's branch");
+        const Action* inv2 = Sent(a, "INVITE ");
+        Check(inv2 && m.CallId() == id && inv2->text.contains(std::format("\r\nCall-ID: {}\r\n", id)), "the INVITE goes out again under the same Call-ID");
+        Check(inv2 && inv2->text.contains("\r\nCSeq: 2 INVITE\r\n"), "... with the next sequence number");
+        Check(inv2 && inv1 && inv2->text.substr(0, inv2->text.find("\r\n")) == inv1->text.substr(0, inv1->text.find("\r\n")), "... the same request line");
+        Check(inv2 && inv1 && imsd::sip::Header(inv2->text, "From") == imsd::sip::Header(inv1->text, "From"), "... the same From and tag");
+        Check(inv2 && inv1 && imsd::sip::Header(inv2->text, "To") == imsd::sip::Header(inv1->text, "To"), "... the same To");
+        Check(inv2 && inv1 && imsd::sip::Header(inv2->text, "Via") != imsd::sip::Header(inv1->text, "Via"), "... a branch of its own");
+        Check(inv2 && inv2->text.contains("\r\nSession-Expires: 3600;refresher=uac\r\nMin-SE: 3600\r\n"), "... the 422's Min-SE as its Min-SE and as its session interval");
+        const Action* log = Find(a, Action::Type::Log);
+        Check(log && log->text == "call ims-call-40: INVITE final 422, Min-SE 3600 — the INVITE again with Session-Expires 3600", "the journal names the minimum and the interval sent");
+        Check(Has(a, Action::Type::SetDeadline) && !Has(a, Action::Type::State) && m.State() == CallState::Dialing && !m.Terminated(), "the call goes on dialing, its timeout armed again, no state announced");
+        Check(m.Unanswered() && m.ResendDue(), "the INVITE sent again has had no response and has a resend of its own");
+        // an answer of the replaced transaction is not this one's
+        Check(m.OnInviteResponse(R422(id, 1, "7200")).empty() && m.OnInviteResponse(R200(id)).empty() && m.OnInviteResponse(R183(id)).empty() && m.State() == CallState::Dialing && m.Unanswered(), "an answer with the replaced INVITE's number is dropped");
+        // the second INVITE's own answers
+        auto a183 = m.OnInviteResponse(Cseq(R183(id), 2));
+        const Action* prack = Sent(a183, "PRACK ");
+        Check(prack && prack->text.contains("RAck: 1 2 INVITE\r\n") && prack->text.contains("CSeq: 3 PRACK\r\n"), "the PRACK names the second INVITE and takes the number after it");
+        Check(prack && prack->text.contains("\r\nTo: <sip:1233@ims>;tag=remote7\r\n"), "... in the dialog the second INVITE's 183 made");
+        auto a200 = m.OnInviteResponse(Cseq(R200(id), 2));
+        const Action* ack2 = Sent(a200, "ACK ");
+        Check(ack2 && ack2->text.contains("\r\nCSeq: 2 ACK\r\n") && Has(a200, Action::Type::StartMedia) && m.State() == CallState::Active, "the second INVITE's 200 is ACKed with its number and the call is active");
+    }
+
+    // ---- the flow dies under the INVITE sent again: the shell reopens it
+    //      and that INVITE goes out once more, byte for byte; a flow that
+    //      dies again ends the call
+    {
+        imsd::util::Rng rng(79);
+        CallMachine m(c, rng, "ims-call-53", "1233", 50004, false);
+        auto start = m.Start();
+        const Action* inv1 = Sent(start, "INVITE ");
+        auto a = m.OnInviteResponse(R422(m.CallId(), 1, "3600"));
+        const Action* inv2 = Sent(a, "INVITE ");
+        auto again = m.OnFlowReopened();
+        const Action* resent = Sent(again, "INVITE ");
+        Check(inv1 && inv2 && resent && resent->text == inv2->text && resent->text != inv1->text, "the INVITE sent again for a 422 is the one resent over a reopened flow, byte for byte");
+        Check(m.Unanswered() && !m.ResendDue() && m.OnFlowReopened().empty(), "... once");
+        auto lost = m.OnFlowLost();
+        const Action* t = Find(lost, Action::Type::State);
+        Check(t && t->reason == "error" && m.Terminated() && Sent(lost, "INVITE ") == nullptr, "... and a flow that dies again ends its call with error");
+    }
+
+    // ---- a hang-up while the INVITE sent again awaits its final cancels
+    //      that INVITE
+    {
+        imsd::util::Rng rng(80);
+        CallMachine m(c, rng, "ims-call-54", "1233", 50004, false);
+        m.Start();
+        const std::string id = m.CallId();
+        auto a = m.OnInviteResponse(R422(id, 1, "3600"));
+        const Action* inv2 = Sent(a, "INVITE ");
+        auto h = m.OnHangup();
+        const Action* cancel = Sent(h, "CANCEL ");
+        Check(inv2 && cancel && cancel->text.contains("\r\nCSeq: 2 CANCEL\r\n") && imsd::sip::Header(cancel->text, "Via") == imsd::sip::Header(inv2->text, "Via"), "a hang-up after the INVITE was sent again: a CANCEL with the second INVITE's number and branch");
+        auto e = m.OnInviteResponse(Cseq(Final(id, 487, "Request Terminated"), 2));
+        const Action* t = Find(e, Action::Type::State);
+        Check(Sent(e, "INVITE ") == nullptr && m.Terminated() && t && t->reason == "local-hangup", "... and its 487 ends the call as a hang-up");
+    }
+
+    // ---- what the refused transaction left is not the second INVITE's: a
+    //      183 before the 422 (the ringing state, a PRACKed RSeq, an early
+    //      answer), the refusal's Record-Route and Contact, a resend used
+    {
+        auto refused = [&](CallMachine& m) {
+            m.Start();
+            m.OnFlowReopened();                              // the first INVITE's one resend
+            m.OnInviteResponse(R183(m.CallId()));            // ringing; RSeq 1 PRACKed; an answer on port 6004
+            std::string r = R422(m.CallId(), 1, "3600");
+            r.replace(r.find("Content-Length"), 0, "Record-Route: <sip:[2001:db8::bad]:6000;lr>\r\nContact: <sip:refuser@[2001:db8::bad]:5060>\r\nReason: Q.850;cause=31\r\n");
+            return m.OnInviteResponse(r);
+        };
+        imsd::util::Rng rng(74);
+        CallMachine m(c, rng, "ims-call-48", "1233", 50004, false);
+        auto a = refused(m);
+        const std::string id = m.CallId();
+        const Action* st = Find(a, Action::Type::State);
+        Check(Sent(a, "INVITE ") != nullptr && m.State() == CallState::Dialing && st && st->state == "dialing" && st->reason == "outgoing", "a 422 after a 183: the INVITE again, and the call announced as dialing again");
+        Check(Logged(a, "call ims-call-48: INVITE final 422, Min-SE 3600, Reason: Q.850;cause=31 — the INVITE again with Session-Expires 3600") != nullptr, "the refusal's Reason is in the line of the INVITE sent again");
+        Check(m.Unanswered() && m.ResendDue(), "the second INVITE has a resend of its own although the first used one");
+        const Action* inv = Sent(a, "INVITE ");
+        Check(inv && inv->text.contains("\r\nCSeq: 3 INVITE\r\n"), "after a PRACK numbered 2 the second INVITE takes 3");
+        auto b183 = m.OnInviteResponse(Cseq(R183(id), 3));
+        const Action* prack = Sent(b183, "PRACK ");
+        Check(prack && prack->text.contains("RAck: 1 3 INVITE\r\n") && prack->text.contains("CSeq: 4 PRACK\r\n"), "the second INVITE's 183 is PRACKed although the first's had the same RSeq");
+        Check(prack && prack->text.starts_with("PRACK sip:termgw@[2001:db8::9]:5060 SIP/2.0"), "... to that 183's Contact");
+        // a 200 that brings no route, no Contact and no answer finds none left over
+        imsd::util::Rng rng2(75);
+        CallMachine n(c, rng2, "ims-call-49", "1233", 50004, false);
+        refused(n);
+        auto a200 = n.OnInviteResponse(Cseq(Final(n.CallId(), 200, "OK"), 3));
+        const Action* ack = Sent(a200, "ACK ");
+        Check(ack && ack->text.starts_with("ACK sip:1233;") && !ack->text.contains("2001:db8::bad") && !ack->text.contains("termgw"), "the ACK of a 200 without a Contact or a Record-Route goes to the request-URI: not to the refusal's Contact or the first 183's, not over the refusal's Record-Route");
+        const Action* media = Find(a200, Action::Type::StartMedia);
+        Check(media && media->media.remotePort != 6004 && media->media.remoteIp.empty(), "the first INVITE's early answer is not the second's");
+    }
+
+    // ---- a Min-SE below the interval asked for: sent again with that
+    //      Min-SE, the interval kept
+    {
+        imsd::util::Rng rng(62);
+        CallMachine m(c, rng, "ims-call-41", "1233", 50004, false);
+        m.Start();
+        auto a = m.OnInviteResponse(R422(m.CallId(), 1, "900;x=y"));
+        const Action* inv2 = Sent(a, "INVITE ");
+        Check(inv2 && inv2->text.contains("\r\nSession-Expires: 1800;refresher=uac\r\nMin-SE: 900\r\n"), "a smaller Min-SE is carried and the interval of 1800 kept");
+        Check(Logged(a, "INVITE final 422, Min-SE 900 — the INVITE again with Session-Expires 1800") != nullptr, "... and the journal says so");
+    }
+
+    // ---- a 422 the INVITE is not sent again for: the call ends, and the
+    //      journal has what the refusal named
+    {
+        // the Min-SE the refused INVITE carried, named again
+        imsd::util::Rng rng(63);
+        CallMachine m(c, rng, "ims-call-42", "1233", 50004, false);
+        m.Start();
+        const std::string id = m.CallId();
+        m.OnInviteResponse(R422(id, 1, "3600"));
+        auto a = m.OnInviteResponse(R422(id, 2, "3600"));
+        const Action* ack = Sent(a, "ACK ");
+        Check(ack && ack->text.contains("\r\nCSeq: 2 ACK\r\n"), "the second 422 is ACKed with the second INVITE's number");
+        const Action* t = Find(a, Action::Type::State);
+        Check(Sent(a, "INVITE ") == nullptr && m.Terminated() && t && t->reason == "error", "a 422 that names the Min-SE just sent ends the call");
+        Check(Logged(a, "call ims-call-42 ended: error — INVITE final 422, Min-SE 3600") != nullptr, "... with the minimum in the journal");
+        // none, one that begins with no digit, one of ten digits, the default, zero
+        int n = 0;
+        for (std::string_view v : {"", "soon", "1000000000", "90", "0"}) {
+            imsd::util::Rng r2(64 + n);
+            CallMachine k(c, r2, "ims-call-43", "1233", 50004, false);
+            k.Start();
+            auto b = k.OnInviteResponse(R422(k.CallId(), 1, v));
+            const std::string what = v.empty() ? std::string("a 422 without a Min-SE") : std::format("a 422 with Min-SE '{}'", v);
+            Check(Sent(b, "ACK ") != nullptr && Sent(b, "INVITE ") == nullptr && k.Terminated(), what + " ends the call");
+            const bool read = v == "90" || v == "0";
+            Check(Logged(b, read ? std::format("INVITE final 422, Min-SE {}", v) : std::string("INVITE final 422, no Min-SE read")) != nullptr, what + ": the journal has what was read");
+            n++;
+        }
+        // a Reason on the refusal follows the Min-SE part
+        imsd::util::Rng r3(70);
+        CallMachine q(c, r3, "ims-call-44", "1233", 50004, false);
+        q.Start();
+        std::string r = R422(q.CallId(), 1, "");
+        r.replace(r.find("Content-Length"), 0, "Reason: Q.850;cause=31\r\n");
+        Check(Logged(q.OnInviteResponse(r), "INVITE final 422, no Min-SE read, Reason: Q.850;cause=31") != nullptr, "a 422's Reason is kept in the journal line");
+    }
+
+    // ---- a network that names a larger minimum each time: three INVITEs
+    //      sent again, then the call ends (MinSeAgainMax)
+    {
+        imsd::util::Rng rng(71);
+        CallMachine m(c, rng, "ims-call-45", "1233", 50004, false);
+        m.Start();
+        const std::string id = m.CallId();
+        int sent = 0;
+        for (int i = 1; i <= 3; i++) {
+            auto a = m.OnInviteResponse(R422(id, i, std::to_string(3600 * i)));
+            const Action* inv = Sent(a, "INVITE ");
+            if (inv && inv->text.contains(std::format("\r\nCSeq: {} INVITE\r\n", i + 1)) && inv->text.contains(std::format("\r\nSession-Expires: {};refresher=uac\r\nMin-SE: {}\r\n", 3600 * i, 3600 * i))) sent++;
+        }
+        Check(sent == 3 && !m.Terminated(), "three larger minimums in a row: the INVITE again each time, numbered 2, 3 and 4");
+        auto last = m.OnInviteResponse(R422(id, 4, "14400"));
+        Check(Sent(last, "INVITE ") == nullptr && m.Terminated() && Logged(last, "INVITE final 422, Min-SE 14400") != nullptr, "the fourth ends the call");
+    }
+
+    // ---- a 422 after the answer: no INVITE again; the call ends
+    {
+        imsd::util::Rng rng(77);
+        CallMachine m(c, rng, "ims-call-51", "1233", 50004, false);
+        m.Start();
+        m.OnInviteResponse(R200(m.CallId()));
+        auto a = m.OnInviteResponse(R422(m.CallId(), 1, "3600"));
+        const Action* t = Find(a, Action::Type::State);
+        Check(Sent(a, "INVITE ") == nullptr && m.Terminated() && t && t->reason == "error" && Has(a, Action::Type::StopMedia), "a 422 after the answer: no INVITE again; the call ends and its media stops");
+    }
+
+    // ---- a 486 that carries a Min-SE is no 422: not sent again
+    {
+        imsd::util::Rng rng(78);
+        CallMachine m(c, rng, "ims-call-52", "1233", 50004, false);
+        m.Start();
+        std::string busy = Final(m.CallId(), 486, "Busy Here");
+        busy.replace(busy.find("Content-Length"), 0, "Min-SE: 3600\r\n");
+        auto a = m.OnInviteResponse(busy);
+        Check(Sent(a, "INVITE ") == nullptr && Logged(a, "call ims-call-52 ended: refused-or-busy — INVITE final 486") != nullptr && Logged(a, "Min-SE") == nullptr, "a 486 that carries a Min-SE is no 422: no INVITE again, no Min-SE in its line");
+    }
+
+    // ---- a 422 after the call was cancelled ends it as a hang-up
+    {
+        imsd::util::Rng rng(72);
+        CallMachine m(c, rng, "ims-call-46", "1233", 50004, false);
+        m.Start();
+        m.OnHangup();
+        auto a = m.OnInviteResponse(R422(m.CallId(), 1, "3600"));
+        const Action* t = Find(a, Action::Type::State);
+        Check(Sent(a, "INVITE ") == nullptr && m.Terminated() && t && t->reason == "local-hangup", "a 422 that crosses the user's CANCEL: no INVITE again, a local hang-up");
+    }
+
+    // ---- an emergency call: the 422 is answered on the same attempt; a 422
+    //      the INVITE is not sent again for falls back like any other final
+    {
+        imsd::util::Rng rng(73);
+        CallMachine m(c, rng, "ims-call-47", "112", 50004, false, true);
+        m.Start();
+        const std::string id = m.CallId();
+        auto a = m.OnInviteResponse(R422(id, 1, "3600"));
+        const Action* sos2 = Sent(a, "INVITE ");
+        Check(sos2 && sos2->text.starts_with("INVITE urn:service:sos ") && sos2->text.contains("\r\nCSeq: 2 INVITE\r\n") && sos2->text.contains("\r\nMin-SE: 3600\r\n") && m.CallId() == id, "the emergency INVITE again with the Min-SE, still to urn:service:sos");
+        auto b = m.OnInviteResponse(R422(id, 2, "3600"));
+        const Action* plain = Sent(b, "INVITE ");
+        Check(plain && plain->text.starts_with("INVITE sip:112;phone-context=") && m.CallId() != id && plain->text.contains("\r\nCSeq: 1 INVITE\r\n") && plain->text.contains("\r\nSession-Expires: 1800;refresher=uac\r\nMin-SE: 90\r\n"), "a 422 that ends the emergency attempt falls back to the digits: a new dialog, numbered and timed afresh");
+        auto c2 = m.OnInviteResponse(R422(m.CallId(), 1, "3600"));
+        const Action* plain2 = Sent(c2, "INVITE ");
+        Check(plain2 && plain2->text.starts_with("INVITE sip:112;phone-context=") && plain2->text.contains("\r\nCSeq: 2 INVITE\r\n") && plain2->text.contains("\r\nMin-SE: 3600\r\n"), "... and the fallback's own 422 is answered in its turn");
+    }
+    {
+        // the count of INVITEs sent again is the Call-ID's: after an emergency
+        // attempt that used all three, the fallback's starts at none
+        imsd::util::Rng rng(76);
+        CallMachine m(c, rng, "ims-call-50", "112", 50004, false, true);
+        m.Start();
+        const std::string id = m.CallId();
+        for (int i = 1; i <= 3; i++) m.OnInviteResponse(R422(id, i, std::to_string(3600 * i)));
+        auto b = m.OnInviteResponse(R422(id, 4, "14400"));
+        Check(m.CallId() != id && Sent(b, "INVITE ") != nullptr && Sent(b, "INVITE ")->text.starts_with("INVITE sip:112;phone-context="), "the fourth 422 of the emergency attempt: the fallback");
+        auto d = m.OnInviteResponse(R422(m.CallId(), 1, "3600"));
+        Check(Sent(d, "INVITE ") != nullptr && Sent(d, "INVITE ")->text.contains("\r\nCSeq: 2 INVITE\r\n") && !m.Terminated(), "the fallback's first 422 is answered: its count starts at none");
     }
 
     // ---- user hangup during the sos attempt kills the chain: 487 ends it

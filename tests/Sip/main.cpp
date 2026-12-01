@@ -9,7 +9,8 @@
 // with the Content-Length they read and the unfolding of a folded header
 // section (Unfolded) —, a request whose datagram ends before its body does
 // (CutShortRequest), a refused final's Retry-After and summary (RetryAfter,
-// RefusalSummary), transaction matching (ResponseOf), our binding in a
+// RefusalSummary), the interval a 422's Min-SE names (MinSe), transaction
+// matching (ResponseOf), our binding in a
 // reg-event document (RegInfoContactState), and HeaderUri and Body. These pin
 // the module's edge-case behavior; see the module header before "fixing" one.
 import std;
@@ -403,6 +404,22 @@ int main() {
         Check(!DatagramMessage(folded401 + "a\r\n ", &why).has_value() && why.contains("truncated"), "a datagram shorter than its folded Content-Length: discarded, problem set");
         Check(DatagramMessage("SIP/2.0 200 OK\r\nCall-ID:\r\n a\r\n\r\nv=0\r\n b") == "SIP/2.0 200 OK\r\nCall-ID: a\r\n\r\nv=0\r\n b", "no Content-Length: the header section unfolded, the rest of the datagram the body as it came");
         Check(CutShortRequest("MESSAGE sip:a@example.net SIP/2.0\r\nVia: SIP/2.0/UDP\r\n [2001:db8::2]:6000\r\nContent-Length:\r\n\t9\r\n\r\nhello") == "MESSAGE sip:a@example.net SIP/2.0\r\nVia: SIP/2.0/UDP [2001:db8::2]:6000\r\nContent-Length: 9\r\n\r\n", "a request cut short of a folded Content-Length: its header section unfolded, for the 400");
+    }
+
+    // ---- MinSe (the smallest session interval a 422 names, RFC 4028 5, 6)
+    {
+        auto r422 = [](std::string_view line) {
+            return std::format("SIP/2.0 422 Session Interval Too Small\r\nVia: SIP/2.0/TCP [2001:db8::db43]:45062;branch=z9hG4bKx\r\n{}Content-Length: 0\r\n\r\n", line);
+        };
+        Check(MinSe(r422("Min-SE: 3600\r\n")) == 3600, "Min-SE read");
+        Check(MinSe(r422("min-se:  0090 ;x=1\r\n")) == 90, "Min-SE: any case of the name, spaces, zeros before the number, a parameter after it");
+        Check(MinSe(r422("Min-SE: 999999999\r\n")) == 999999999, "Min-SE of nine digits read");
+        Check(MinSe(r422("Min-SE: 0000000090\r\n")) == 90, "zeros before the number are no digits of it: ten characters, the number 90");
+        Check(MinSe(r422("Min-SE: 0\r\n")) == 0, "Min-SE of zero read as zero");
+        Check(!MinSe(r422("")), "no Min-SE header: none");
+        Check(!MinSe(r422("Min-SE: soon\r\n")) && !MinSe(r422("Min-SE: -90\r\n")) && !MinSe(r422("Min-SE:\r\n")), "Min-SE that begins with no digit: none");
+        Check(!MinSe(r422("Min-SE: 1000000000\r\n")) && !MinSe(r422("Min-SE: 99999999999999999999\r\n")), "Min-SE of more than nine digits: none");
+        Check(!MinSe(r422("Session-Expires: 3600\r\n")), "a Session-Expires is no Min-SE");
     }
 
     // ---- RetryAfter / RefusalSummary (what a refused final is logged as)

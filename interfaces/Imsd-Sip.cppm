@@ -6,8 +6,8 @@ Imsd:Sip — SIP message text layer + TCP framing.
 
 Deliberately a text layer, not a full RFC 3261 parser: the engine works on
 whole messages as strings and pulls out exactly what it needs (headers,
-status codes, the granted registration lifetime), which keeps every message
-loggable and testable as text. A header is asked for by its long name and
+status codes, the granted registration lifetime, the interval a Min-SE
+names), which keeps every message loggable and testable as text. A header is asked for by its long name and
 found under that or its compact form (RFC 3261 7.3.3). Edge-case behavior
 (empty header values, line anchoring, white space before the colon,
 keepalive discards) is pinned by tests/Sip — a change that flips one of
@@ -226,6 +226,18 @@ export namespace imsd::sip {
         auto v = Header(msg, "Retry-After");
         if (!v) return std::nullopt;
         return LeadingDigits(*v);
+    }
+
+    // The interval a message's Min-SE names (RFC 4028 5: delta-seconds,
+    // then parameters), in seconds: the number its value's leading digits
+    // spell, zeros before it aside. nullopt when the header is absent, its
+    // value begins with no digit, or the number has more than nine digits.
+    std::optional<int> MinSe(std::string_view msg) {
+        auto v = Header(msg, "Min-SE");
+        if (!v) return std::nullopt;
+        const auto n = LeadingDigits(*v);
+        if (!n || *n > 999'999'999) return std::nullopt;
+        return static_cast<int>(*n);
     }
 
     // A refused final for the journal: its status line, then the headers

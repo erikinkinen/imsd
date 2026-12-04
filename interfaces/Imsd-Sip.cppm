@@ -193,6 +193,26 @@ export namespace imsd::sip {
         return out;
     }
 
+    // `msg` without its `name:` header lines: every line of the header
+    // section on which Headers would find the name, long or compact
+    // (MatchHeaderLine), is left out, and the other lines and the body stay
+    // as they are. For P-Access-Network-Info as the builders write it, one
+    // line with its value, that is the header whole.
+    std::string WithoutHeader(std::string_view msg, std::string_view name) {
+        std::string out;
+        std::size_t kept = 0;
+        ForEachLine(msg, [&](std::string_view line) {
+            if (MatchHeaderLine(line, name)) {
+                const auto at = static_cast<std::size_t>(line.data() - msg.data());
+                out += msg.substr(kept, at - kept);
+                kept = std::min(at + line.size() + 1, msg.size());
+            }
+            return true;
+        });
+        out += msg.substr(kept);
+        return out;
+    }
+
     // The 3-digit code of a "SIP/2.0 NNN ..." response start-line; nullopt
     // for requests / anything else. Only matches at the start of the message.
     std::optional<int> Status(std::string_view msg) {

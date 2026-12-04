@@ -283,8 +283,7 @@ export namespace imsd::aka {
     // "3GPP-E-UTRAN-FDD;utran-cell-id-3gpp=<mcc><mnc><tac:4hex><eci:7hex>"
     // (TS 24.229 7.2A.4: E-UTRAN cell id = MCC + MNC as broadcast + 16-bit
     // TAC + 28-bit ECI; mmcli prints both hex fields zero-padded wider, so
-    // take the low digits). The stock modem sends exactly this shape in
-    // every REGISTER/INVITE — the TAS reads it to see which access the UE
+    // take the low digits). The TAS reads it to see which access the UE
     // is reachable on. FDD is a constant: every KPN LTE band in use is FDD
     // and MM does not expose the duplex mode. nullopt when the fields are
     // missing or zero (no serving cell) — callers then omit the header

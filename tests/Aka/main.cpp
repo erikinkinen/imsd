@@ -215,8 +215,7 @@ int main() {
     {
         // P-Access-Network-Info from `mmcli --location-get` (real-device
         // output shape; TAC/CI zero-padded wider than the 4/7 hex digits
-        // PANI uses). The mcc+mnc+TAC+ECI concatenation was validated
-        // against a stock modem's on-wire PANI; values here are synthetic.
+        // PANI uses). Values here are synthetic.
         constexpr std::string_view Loc =
             "  --------------------------\n"
             "  3GPP |       operator mcc: 001\n"

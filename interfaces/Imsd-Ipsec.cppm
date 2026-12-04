@@ -25,7 +25,8 @@ rules select — the policies carrying imsd's fingerprint and the reqid-1/2
 transport-mode ESP states in their direction or on the UE's ims-PDN address,
 whoever installed them (§12); and `FileNamesAnotherPair`, whether a state
 file's spi_uc/spi_us name the pair the kernel holds (unknown on either side
-decides nothing).
+decides nothing). And `SaPaths` with `OnSaPath`: whether a packet runs on one
+of the two paths the outbound policies of an SA pair select (§12).
 
 Pure std C++ (the shell runs the commands and captures the text). Command
 shapes and the parser are pinned by tests/Ipsec.
@@ -178,6 +179,29 @@ export namespace imsd::ipsec {
         cmds.push_back(detail::PolicyAdd(local, pcscf, plen, p.portUs, p.portPc, "out", local, pcscf, 2));
         cmds.push_back(detail::PolicyAdd(pcscf, local, plen, p.portPc, p.portUs, "in",  pcscf, local, 2));
         return cmds;
+    }
+
+    // The two paths the outbound policies of an SA pair select
+    // (BuildSetupCommands: reqid 1 from the UE's protected client port to
+    // the P-CSCF's server port, reqid 2 from its protected server port to the
+    // P-CSCF's client port), between the pair's two addresses. The shell
+    // keeps one of the pair it set up without an error or resumed; with no
+    // ports, none.
+    struct SaPaths {
+        std::string local;      // the UE's address the pair is on
+        std::string pcscf;      // the P-CSCF's
+        int portPs = 0;
+        int portPc = 0;
+    };
+
+    // Whether a packet from [fromHost]:fromPort to [toHost]:toPort runs on
+    // one of the two paths of `p`. Addresses are compared as
+    // imsd::util::CanonicalAddr writes them (an IPv6 address in its RFC 5952
+    // form).
+    inline bool OnSaPath(const SaPaths& p, std::string_view fromHost, int fromPort, std::string_view toHost, int toPort) {
+        const int theirs = fromPort == imsd::util::PortUc ? p.portPs : fromPort == imsd::util::PortUs ? p.portPc : 0;
+        return theirs != 0 && toPort == theirs && imsd::util::CanonicalAddr(fromHost) == imsd::util::CanonicalAddr(p.local) &&
+               imsd::util::CanonicalAddr(toHost) == imsd::util::CanonicalAddr(p.pcscf);
     }
 
     // ---- Security-Server (RFC 3329 §2.2) -----------------------------------

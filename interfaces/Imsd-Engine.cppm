@@ -603,17 +603,16 @@ export namespace imsd::engine {
             return a;
         }
 
-        // A response to an INVITE of ours (the shell has matched the Call-ID
-        // and the method).
+        // A retry with a different Min-SE retains the Call-ID, but a
+        // response to the replaced CSeq belongs to the old transaction.
+        bool MatchesInviteResponse(std::string_view msg) const {
+            return direction_ == Direction::Outgoing &&
+                   imsd::sip::ResponseOf(msg, d_.callid, std::format("{} INVITE", d_.invCseq));
+        }
+
         std::vector<Action> OnInviteResponse(std::string_view msg) {
             std::vector<Action> a;
-            if (direction_ == Direction::Incoming)
-                return a;   // a UAS has no INVITE transaction of its own
-            // An answer to an INVITE this call has since sent again under
-            // its Call-ID (AgainWithMinSe) is the replaced transaction's:
-            // the shell matches the Call-ID and the method, the sequence
-            // number is told apart here.
-            if (!imsd::sip::ResponseOf(msg, d_.callid, std::format("{} INVITE", d_.invCseq))) return a;
+            if (!MatchesInviteResponse(msg)) return a;
             AbsorbDialog(msg);
             auto st = imsd::sip::Status(msg);
             if (!st) return a;

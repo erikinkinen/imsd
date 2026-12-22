@@ -36,7 +36,7 @@ at DTMF_PT, never at the audio's payload type — are played as the tones
 they stand for, in step with the audio clock.
 
 Usage: imsd-media <local-ip> <rtp-port> <remote-ip> <remote-port> <pt> <secs> <out-base>
-       imsd-media --connected-udp <connected-udp-fd> <pt>
+       imsd-media --connected-udp <connected-udp-fd> <pt> [policy-fd]
        imsd-media --selftest   (payload pack/depay roundtrip, both formats,
                                 both AMR codecs; G.711 table roundtrip; the
                                 telephone-event payload, codes and Q.23
@@ -60,20 +60,25 @@ capture, or .stats sidecar is used on this path.
 
 #include <arpa/inet.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <pwd.h>
 #include <signal.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 import std;
 
 #include "pipewire-targets.hpp"
+#include "mtk/policy.hpp"
 
 namespace {
 
@@ -477,22 +482,23 @@ bool ConnectedRtp(int fd) {
 // Logged per call so a journal shows which session the helpers were aimed at.
 struct AudioSession { uid_t uid = 0; std::string name; };
 
-const AudioSession& Session() {
+const AudioSession& Session(bool privateSession = false) {
     static std::once_flag once;
     static AudioSession s;
-    std::call_once(once, [] {
+    std::call_once(once, [privateSession] {
         passwd pw{};
         passwd* res = nullptr;
         char buf[4096];
         const char* given = std::getenv("AUDIO_USER");
         std::string want = given ? given : "user";
-        if (!given) std::println(std::cerr, "imsd-media: no AUDIO_USER in the environment (a caller older than 0.3.10, or a hand run); trying the account `user`");
-        if (want.empty())
-            std::println(std::cerr, "imsd-media: AUDIO_USER empty (no session to aim at); the helpers run as uid 0 (no audio)");
+        if (!given && !privateSession) std::println(std::cerr, "imsd-media: no AUDIO_USER in the environment (a caller older than 0.3.10, or a hand run); trying the account `user`");
+        if (want.empty()) {
+            if (!privateSession) std::println(std::cerr, "imsd-media: AUDIO_USER empty (no session to aim at); the helpers run as uid 0 (no audio)");
+        }
         else if (getpwnam_r(want.c_str(), &pw, buf, sizeof buf, &res) == 0 && res) { s.uid = res->pw_uid; s.name = want; }
-        else
+        else if (!privateSession)
             std::println(std::cerr, "imsd-media: AUDIO_USER '{}' is not an account; the helpers run as uid 0 (no audio)", want);
-        std::println(std::cerr, "imsd-media: audio session: {} -> /run/user/{}", s.name.empty() ? std::string("(none)") : s.name, s.uid);
+        if (!privateSession) std::println(std::cerr, "imsd-media: audio session: {} -> /run/user/{}", s.name.empty() ? std::string("(none)") : s.name, s.uid);
     });
     return s;
 }
@@ -545,9 +551,22 @@ Child SpawnPw(bool play, bool toChild, int rate, const imsd::PipeWireTargets& ta
     return {pid, pipefd[0]};
 }
 
-bool ReadExact(int fd, std::uint8_t* buf, std::size_t n) {
+// A target can disappear while a call is active. The worker must still
+// be able to stop when the policy owner revokes the negotiated flow.
+bool PipeReady(int fd, short events, const std::atomic<bool>& stop) {
+    pollfd p{fd, events, 0};
+    while (!stop.load()) {
+        int rc = poll(&p, 1, 100);
+        if (rc > 0) return (p.revents & events) != 0;
+        if (rc < 0 && errno != EINTR) return false;
+    }
+    return false;
+}
+
+bool ReadExact(int fd, std::uint8_t* buf, std::size_t n, const std::atomic<bool>& stop) {
     std::size_t got = 0;
     while (got < n) {
+        if (!PipeReady(fd, POLLIN, stop)) return false;
         ssize_t r = read(fd, buf + got, n - got);
         if (r <= 0) return false;
         got += static_cast<std::size_t>(r);
@@ -578,7 +597,8 @@ struct TxState {
 // with its slot (`ts` empty), an event packet with the event's start
 // (`ts` given — constant over the event, §2.5.1.2). Returns the timestamp
 // used.
-std::uint32_t RtpSendPacket(int sock, TxState& st, int pt, bool marker, std::optional<std::uint32_t> ts, std::span<const std::uint8_t> payload) {
+std::uint32_t RtpSendPacket(int sock, TxState& st, int pt, bool marker, std::optional<std::uint32_t> ts,
+                            std::span<const std::uint8_t> payload, bool fromMic = false) {
     std::uint8_t hdr[12];
     sockaddr_storage a1;
     sockaddr_storage a2;
@@ -606,6 +626,8 @@ std::uint32_t RtpSendPacket(int sock, TxState& st, int pt, bool marker, std::opt
         if (sendto(sock, pkt.data(), pkt.size(), 0, l ? reinterpret_cast<sockaddr*>(&a) : nullptr, l) >= 0) {
             std::scoped_lock g(st.lock);
             st.tx++;
+            if (pt != st.pt) st.txDtmf++;
+            else if (fromMic) st.txMic++;
         }
     };
     sendTo(a1, l1);
@@ -615,8 +637,8 @@ std::uint32_t RtpSendPacket(int sock, TxState& st, int pt, bool marker, std::opt
 }
 
 // an audio frame: the stream's payload type, stamped with its slot
-void RtpSend(int sock, TxState& st, std::span<const std::uint8_t> payload) {
-    RtpSendPacket(sock, st, st.pt, false, std::nullopt, payload);
+void RtpSend(int sock, TxState& st, std::span<const std::uint8_t> payload, bool fromMic) {
+    RtpSendPacket(sock, st, st.pt, false, std::nullopt, payload, fromMic);
 }
 
 // ---- DTMF: RFC 4733 telephone-event packets on the uplink -----------------
@@ -697,7 +719,7 @@ public:
     // or the frame (false; an empty frame, a DTX gap, sends nothing). One
     // decision and one send per slot, so no frame can land inside an event
     // whichever thread holds the slot.
-    bool SendSlot(int sock, TxState& st, int pt, std::span<const std::uint8_t> frame) {
+    bool SendSlot(int sock, TxState& st, int pt, std::span<const std::uint8_t> frame, bool fromMic = false) {
         std::scoped_lock g(lock_);
         if (gap_ > 0) {
             gap_--;
@@ -712,14 +734,13 @@ public:
             const int reported = std::min(slot_, DtmfToneSlots);
             const auto payload = DtmfPayload(event_, slot_ >= DtmfToneSlots, static_cast<std::uint16_t>(reported * st.tsStep));
             start_ = RtpSendPacket(sock, st, pt, slot_ == 1, start_, payload);
-            { std::scoped_lock s(st.lock); st.txDtmf++; }
             if (slot_ == DtmfToneSlots + DtmfEndRepeats) {
                 event_ = -1;
                 gap_ = DtmfGapSlots;
             }
             return true;
         }
-        if (!frame.empty()) RtpSend(sock, st, frame);
+        if (!frame.empty()) RtpSend(sock, st, frame, fromMic);
         return false;
     }
 private:
@@ -906,12 +927,15 @@ int main(int argc, char** argv) {
     double secs = 86400;
     std::string rIp, out;
     TxState st;
+    imsd::mtk_soc::RtpPolicy policy;
     if (connected) {
-        if (argc != 4) return 2;
+        if (argc != 4 && argc != 5) return 2;
         sock = Decimal(argv[2]);
         pt = Decimal(argv[3]);
         if (pt < 0 || pt > 127) return 2;
         if (!ConnectedRtp(sock)) return 1;
+        if (argc == 5 && !policy.Adopt(Decimal(argv[4]))) return 1;
+        if (argc == 4 && EnvBool("MT6293_RTP_POLICY", false)) return 1;
     } else {
         if (argc < 8) {
             std::println(std::cerr, "usage: imsd-media local rtp_port remote_ip remote_port pt secs out");
@@ -948,6 +972,10 @@ int main(int argc, char** argv) {
     auto frameSamples = static_cast<std::size_t>(FrameSamples(codec));
     bool mic = EnvBool("MIC", false);
     bool play = EnvBool("PLAY", false);
+    if (connected && (mic || play) && geteuid() == 0 && Session(true).name.empty()) {
+        std::println(std::cerr, "imsd-media: no audio session");
+        return 1;
+    }
     int amrMode = std::atoi(EnvOr("AMR_MODE", codec == Codec::AmrWb ? "2" : "7").c_str());
     double gain = std::atof(EnvOr("GAIN", "1.0").c_str());
     double playGain = std::atof(EnvOr("PLAY_GAIN", "1.0").c_str());
@@ -1007,7 +1035,8 @@ int main(int argc, char** argv) {
             std::vector<std::int16_t> samples(frameSamples);
             auto next = Clock::now();
             while (!stop.load()) {
-                if (!ReadExact(fd, raw.data(), raw.size())) {
+                if (!ReadExact(fd, raw.data(), raw.size(), stop)) {
+                    if (stop.load()) break;
                     std::println(std::cerr, "imsd-media: mic: {} EOF; silence fallback", pid > 0 ? "pw-record" : "MIC_SRC");
                     break;
                 }
@@ -1031,8 +1060,7 @@ int main(int argc, char** argv) {
                     payload = G711Payload(codec, samples);
                 }
                 // the slot's packet: the event's, or this frame
-                if (dtmf.SendSlot(sock, st, dtmfPt, payload) || payload.empty()) continue;
-                { std::scoped_lock g(st.lock); st.txMic++; }
+                dtmf.SendSlot(sock, st, dtmfPt, payload, true);
             }
             st.micOn.store(false);
             close(fd);
@@ -1064,7 +1092,7 @@ int main(int argc, char** argv) {
     std::mutex qlock;
     std::condition_variable qcv;
     std::deque<PktItem> playq;
-    std::uint64_t rxPlayed = 0;
+    std::atomic<std::uint64_t> rxPlayed{0};
     std::uint64_t cng = 0;
     std::uint64_t late = 0;
     std::uint64_t qdrop = 0;
@@ -1080,7 +1108,8 @@ int main(int argc, char** argv) {
                 const char* p = reinterpret_cast<const char*>(pcm.data());
                 std::size_t off = 0;
                 while (off < bytes) {
-                    ssize_t w = write(playCh.fd, p + off, bytes - off);
+                    if (!PipeReady(playCh.fd, POLLOUT, stop)) return false;
+                    ssize_t w = write(playCh.fd, p + off, std::min<std::size_t>(bytes - off, PIPE_BUF));
                     if (w <= 0) return false;
                     off += static_cast<std::size_t>(w);
                 }
@@ -1194,10 +1223,10 @@ int main(int argc, char** argv) {
                     if (!writePcm(pcm)) return;
                 }
                 for (auto& f : frames) {
-                    rxPlayed++;
                     std::vector<std::int16_t> pcm = decodeFrame(f);
                     applyGain(pcm);
                     if (!writePcm(pcm)) return;
+                    rxPlayed++;
                 }
                 expect = (item.ts + static_cast<std::uint32_t>(frameSamples * frames.size())) & 0xFFFFFFFF;
             }
@@ -1272,10 +1301,26 @@ int main(int argc, char** argv) {
     std::uint64_t rxBytes = 0;
     bool gotMedia = false;
     bool mediaEnded = false;
+    bool policyLost = false;
+    double nextReport = t0 + 0.5;
     std::string firstSrc;
 
     while (Now() - t0 < secs && !Quit.load()) {
         double now = Now();
+        if (policy.Fd() >= 0) {
+            policyLost = !policy.Alive();
+            if (!policyLost && now >= nextReport) {
+                std::scoped_lock g(st.lock);
+                policyLost = !policy.Report(CodecName(codec), st.tx - st.txDtmf, rx - rxDtmf,
+                                            st.txMic, rxPlayed.load());
+                nextReport = now + 0.5;
+            }
+            if (policyLost) {
+                shutdown(sock, SHUT_RDWR);
+                std::println(std::cerr, "imsd-media: RTP policy lost");
+                break;
+            }
+        }
         if (mediaTimeout > 0 && gotMedia && now - lastRx > mediaTimeout) {
             mediaEnded = true;
             break;
@@ -1353,17 +1398,24 @@ int main(int argc, char** argv) {
         close(playCh.fd);
         int status;
         for (int i = 0; i < 20; i++) {
-            if (waitpid(playCh.pid, &status, WNOHANG) != 0) break;
+            auto done = waitpid(playCh.pid, &status, WNOHANG);
+            if (done == playCh.pid || (done < 0 && errno == ECHILD)) {
+                playCh.pid = -1;
+                break;
+            }
             usleep(100000);
         }
-        kill(playCh.pid, SIGKILL);
-        waitpid(playCh.pid, nullptr, 0);
+        if (playCh.pid > 0) {
+            kill(playCh.pid, SIGKILL);
+            while (waitpid(playCh.pid, nullptr, 0) < 0 && errno == EINTR) {}
+        }
     }
     close(sock);
 
     if (connected) {
         std::println("imsd-media: tx={} mic={} rx={} played={} dropped={}",
-                     st.tx, st.txMic, rx, rxPlayed, qdrop);
+                     st.tx, st.txMic, rx, rxPlayed.load(), qdrop);
+        if (policyLost) return 1;
         return mediaEnded ? ExitMediaTimeout : 0;
     }
     // .stats sidecar (tiny; always written)
@@ -1373,10 +1425,10 @@ int main(int argc, char** argv) {
             "\"rx_played\": {}, \"rx_dtmf\": {}, \"tones\": {}, \"cng\": {}, \"late\": {}, \"qdrop\": {}, "
             "\"first_src\": \"{}\", \"dst\": \"{}:{}\", \"pt\": {}, \"dtmf_pt\": {}, \"dtmf_rx_pt\": {}, \"mic\": {}, "
             "\"play\": {}, \"amr_mode\": {}, \"media_ended\": {}}}",
-            CodecName(codec), st.tx, st.txMic, st.txDtmf, rx, rxBytes, rxPlayed, rxDtmf, tones, cng, late, qdrop, firstSrc,
+            CodecName(codec), st.tx, st.txMic, st.txDtmf, rx, rxBytes, rxPlayed.load(), rxDtmf, tones, cng, late, qdrop, firstSrc,
             rIp, rPort, pt, dtmfPt, dtmfRxPt, mic, play, amrMode, mediaEnded);
         std::fclose(sf);
     }
-    std::println("imsd-media: codec={} tx={} tx_mic={} tx_dtmf={} rx={} rx_played={} rx_dtmf={} tones={} cng={} late={} " "qdrop={} rx_bytes={} first_src={} media_ended={}", CodecName(codec), st.tx, st.txMic, st.txDtmf, rx, rxPlayed, rxDtmf, tones, cng, late, qdrop, rxBytes, firstSrc, mediaEnded);
+    std::println("imsd-media: codec={} tx={} tx_mic={} tx_dtmf={} rx={} rx_played={} rx_dtmf={} tones={} cng={} late={} " "qdrop={} rx_bytes={} first_src={} media_ended={}", CodecName(codec), st.tx, st.txMic, st.txDtmf, rx, rxPlayed.load(), rxDtmf, tones, cng, late, qdrop, rxBytes, firstSrc, mediaEnded);
     return mediaEnded ? ExitMediaTimeout : 0;
 }

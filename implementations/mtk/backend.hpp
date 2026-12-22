@@ -34,6 +34,7 @@ public:
         const std::string& binary, const std::string& local, int port, const std::string& output,
         const std::atomic<bool>& stopping) override;
     bool CloseMedia() override { return mediaRoute_.Close(); }
+    bool MediaPolicy() const override { return policy_; }
 
 private:
     // Hold the lock through link rollback and Bearer.Delete even on exceptions.
@@ -41,6 +42,7 @@ private:
     std::function<bool()> stopping_;
     Bearer bearer_;
     Media mediaRoute_;
+    const bool policy_ = EnvOr("MT6293_RTP_POLICY", "0") == "1";
 
     Link network;
     std::string local;

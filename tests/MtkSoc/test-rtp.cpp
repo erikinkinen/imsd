@@ -3,6 +3,9 @@
 // are needed to exercise partial failure and interface replacement.
 #include <arpa/inet.h>
 #include <errno.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+#include <sys/un.h>
 #include <time.h>
 #include <string.h>
 #include <net/if.h>
@@ -10,6 +13,7 @@
 #include <poll.h>
 #include <unistd.h>
 import std;
+#include "mtk/policy.hpp"
 #include "mtk/link.hpp"
 
 namespace {
@@ -29,6 +33,74 @@ void Refused(F action) {
     try { action(); }
     catch (const std::runtime_error&) { return; }
     throw std::logic_error("accepted an invalid RTP setup");
+}
+
+// Exercise the real AF_UNIX handshake in a private directory. No listener
+// is needed on the system path and no datagrams leave the process.
+void Firewall() {
+    using imsd::mtk_soc::RtpPolicy;
+    using imsd::mtk_soc::link::Fd;
+    char dir[] = "/tmp/imsd-rtp-XXXXXX";
+    Check(mkdtemp(dir) != nullptr, "tempdir");
+    const std::string path = std::string(dir) + "/gate";
+    auto request = [&](RtpPolicy& gate) { return gate.Request(Local, 50004, Peer, 23000, path.c_str()); };
+    RtpPolicy missing;
+    Check(!request(missing), "absent listener");
+    Fd server(socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0));
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    std::memcpy(addr.sun_path, path.c_str(), path.size() + 1);
+    Check(bind(server.fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0 &&
+          listen(server.fd, 1) == 0, "listen");
+    RtpPolicy unsafe;
+    Check(chmod(path.c_str(), 0644) == 0 && !request(unsafe), "public listener");
+    Check(chmod(path.c_str(), 0600) == 0, "private listener");
+    int pair[2];
+    Check(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "stream");
+    Fd a(pair[0]), b(pair[1]);
+    Check(!unsafe.Adopt(a.fd) && !unsafe.Adopt(-1), "wrong policy descriptor");
+    auto readable = [](int fd) {
+        pollfd p{fd, POLLIN, 0};
+        return poll(&p, 1, 4500) > 0;
+    };
+    for (std::string reply : {"OK", "NO", "OK\n", "O", "", "timeout"}) {
+        std::jthread broker([&] {
+            Check(readable(server.fd), "request timeout");
+            Fd client(accept4(server.fd, nullptr, nullptr, SOCK_CLOEXEC));
+            auto receive = [&]() {
+                char data[256];
+                Check(readable(client.fd), "read timeout");
+                auto n = recv(client.fd, data, sizeof(data), MSG_TRUNC);
+                Check(n >= 0 && n < 256, "packet size");
+                return std::string(data, n);
+            };
+            Check(receive() == "OPEN 2001:db8:1::1 50004 2001:db8:2::1 23000", "flow scope");
+            if (reply == "timeout") {
+                Check(receive().empty(), "missing timeout cleanup");
+                return;
+            }
+            if (reply.empty()) return;
+            Check(send(client.fd, reply.data(), reply.size(), MSG_NOSIGNAL) == ssize_t(reply.size()), "reply");
+            if (reply == "OK") {
+                Check(receive() == "RTP AMR-WB 102 101 100 99", "counter format");
+                return;
+            }
+            Check(receive().empty(), "traffic after refusal");
+        });
+        RtpPolicy gate;
+        const auto start = std::chrono::steady_clock::now();
+        Check(request(gate) == (reply == "OK"), "unexpected authorization decision");
+        if (reply == "timeout")
+            Check(std::chrono::steady_clock::now() - start >= std::chrono::seconds(3), "early timeout");
+        if (reply != "OK") continue;
+        Check(fcntl(gate.Fd(), F_GETFD) == FD_CLOEXEC, "parent cloexec");
+        RtpPolicy worker;
+        Check(worker.Adopt(dup(gate.Fd())) && fcntl(worker.Fd(), F_GETFD) == FD_CLOEXEC, "worker cloexec");
+        Check(worker.Report("AMR-WB", 102, 101, 100, 99), "report");
+        broker.join();
+        Check(!worker.Alive() && !worker.Report("AMR-WB", 103, 102, 101, 100), "revoked flow");
+    }
+    Check(unlink(path.c_str()) == 0 && rmdir(dir) == 0, "cleanup");
 }
 
 void Exercise(std::string_view failure) {
@@ -128,6 +200,7 @@ void Exercise(std::string_view failure) {
 } // namespace
 
 int main() {
+    Firewall();
     for (auto failure : {"ok", "priority", "lookup busy", "table busy", "bind", "route", "rule",
                          "device", "source", "table", "missing", "multiple", "connect", "lost",
                          "delete", "destructor"})

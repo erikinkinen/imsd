@@ -14,6 +14,7 @@ import Imsd;
 #include "mtk/backend.hpp"
 #include "mtk/card.hpp"
 #include "mm/subscriber.hpp"
+#include "mtk/policy.hpp"
 
 namespace imsd::mtk_soc {
 
@@ -60,14 +61,16 @@ std::optional<aka::AkaResult> Session::Authenticate(int, const std::string&, std
 namespace {
 struct ConnectedMedia final : MediaLaunch {
     link::Fd rtp{-1};
+    RtpPolicy gate;
 };
 } // namespace
 
 std::unique_ptr<MediaLaunch> Session::PrepareMedia(const engine::MediaLeg& leg,
-    const std::string& binary, const std::string& local, int, const std::string&,
-    const std::atomic<bool>&) {
+    const std::string& binary, const std::string& local, int port, const std::string&,
+    const std::atomic<bool>& stopping) {
     auto launch = std::make_unique<ConnectedMedia>();
     if (leg.payloadType > 127) return {};
+    if (policy_) std::println(std::cerr, "imsd: negotiated codec {}", leg.codec);
     std::string peer;
     try {
         peer = leg.remoteIp;
@@ -77,6 +80,15 @@ std::unique_ptr<MediaLaunch> Session::PrepareMedia(const engine::MediaLeg& leg,
         return {};
     }
     launch->argv = {binary, "--connected-udp", std::to_string(launch->socket), std::to_string(leg.payloadType)};
+    if (policy_) {
+        if (!launch->gate.Request(local, port, peer, leg.remotePort) || !network.Usable() || stopping.load()) {
+            std::println(std::cerr, "imsd: RTP authorization failed");
+            mediaRoute_.Close();
+            return {};
+        }
+        launch->policy = launch->gate.Fd();
+        launch->argv.push_back(std::to_string(launch->policy));
+    }
     return launch;
 }
 

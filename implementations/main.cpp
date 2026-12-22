@@ -1827,6 +1827,8 @@ private:
         std::string cseq(imsd::sip::Header(msg, "CSeq").value_or(""));
         std::string callid(imsd::sip::Header(msg, "Call-ID").value_or(""));
         if (call_ && callid == call_->CallId() && cseq.ends_with("INVITE")) {
+            if (rtpPolicy_ && *st >= 100 && *st <= 699 && call_->MatchesInviteResponse(msg))
+                std::println(std::cerr, "imsd: INVITE response {}", *st);
             Execute(call_->OnInviteResponse(msg));
             MaybeDropCall();
         } else if (!OnSmsResponse(msg, *st)) {
@@ -1968,6 +1970,7 @@ private:
     bool closeFlowWhenIdle_ = false;   // a binding was terminated under a call: its flow closes with the call
     imsd::Backend& backend_;
     const bool managed_ = backend_.Managed() != nullptr;
+    const bool rtpPolicy_ = backend_.MediaPolicy();
     pid_t mediaPid_ = -1;
     int mediaCtl_ = -1;       // our end of the leg's control pipe (its stdin)
     double deadline_ = 0;
@@ -3867,7 +3870,12 @@ private:
     }
 
     bool StartMedia(const imsd::engine::MediaLeg& leg) {
-        if (!leg.Valid()) { Log("SDP answer missing media endpoint; no media leg"); return false; }
+        if (!leg.Valid() || (managed_ && (leg.payloadType > 127 ||
+            (leg.codec != "AMR" && leg.codec != "AMR-WB" && leg.codec != "PCMA" && leg.codec != "PCMU")))) {
+            if (rtpPolicy_) std::println(std::cerr, "imsd: invalid media answer");
+            Log("SDP answer missing media endpoint; no media leg");
+            return false;
+        }
         Log(std::format("media {} pt={} octet={} -> [{}]:{}, telephone-event pt {}{}", leg.codec, leg.payloadType, leg.octetAlign, leg.remoteIp, leg.remotePort,
                         leg.dtmfPt ? std::to_string(*leg.dtmfPt) : std::string("none"),
                         leg.dtmfRxPt && leg.dtmfRxPt != leg.dtmfPt ? std::format(" (theirs {})", *leg.dtmfRxPt) : std::string()));
@@ -3898,6 +3906,7 @@ private:
         if (pid == 0) {
             if (launch->socket >= 0 && (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != parent ||
                              fcntl(launch->socket, F_SETFD, 0) < 0)) _exit(127);
+            if (launch->policy >= 0 && fcntl(launch->policy, F_SETFD, 0) < 0) _exit(127);
             if (ctl[0] >= 0) dup2(ctl[0], STDIN_FILENO);   // dup2 clears the close-on-exec
             if (geteuid() == 0) {
                 // no session is said with an empty value: imsd-media reads a
@@ -4362,6 +4371,10 @@ int main(int argc, char** argv) {
     if (argc > 2 || (!NativePdn && backend != "qmi") ||
         (argc == 2 && !(probe || (NativePdn ? transport || check || gen93 : session)))) {
         std::println(std::cerr, "imsd: invalid backend or option");
+        return 2;
+    }
+    if (NativePdn && EnvOr("MT6293_RTP_POLICY", "0") != "0" && EnvOr("MT6293_RTP_POLICY", "0") != "1") {
+        std::println(std::cerr, "imsd: invalid MT6293_RTP_POLICY");
         return 2;
     }
     if (!imsd::PipeWireTargets::Environment().Valid()) {

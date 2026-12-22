@@ -143,9 +143,13 @@ extern "C" Configuration CrafterBuildProject(std::span<const std::string_view> a
         media.type = ConfigurationType::Executable;
         {
             std::array<fs::path, 0> ifaces = {};
-            std::array<fs::path, 1> impls = { "implementations/media" };
+            std::array<fs::path, 2> impls = {
+                "implementations/media",
+                "implementations/mtk/policy",
+            };
             media.GetInterfacesAndImplementations(ifaces, impls);
         }
+        media.compileFlags.push_back("-Iimplementations");
         media.linkFlags.push_back("-ldl");       // dlopen the AMR-WB codecs
         media.linkFlags.push_back("-lpthread");  // std::jthread playout/mic
         return media;
@@ -205,7 +209,7 @@ extern "C" Configuration CrafterBuildProject(std::span<const std::string_view> a
     cfg.dependencies = { Core.get(), Bus.get() };
     {
         std::array<fs::path, 0> ifaces = {};
-        std::array<fs::path, 13> impls = {
+        std::array<fs::path, 14> impls = {
             "implementations/main",
             "implementations/mm/bearer",
             "implementations/mm/subscriber",
@@ -213,6 +217,7 @@ extern "C" Configuration CrafterBuildProject(std::span<const std::string_view> a
             "implementations/mtk/bearer",
             "implementations/mtk/card",
             "implementations/mtk/gen93",
+            "implementations/mtk/policy",
             "implementations/network/link",
             "implementations/network/rtp",
             "implementations/network/xfrm",

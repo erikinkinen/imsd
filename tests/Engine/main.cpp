@@ -273,6 +273,10 @@ int main() {
         Check(Has(start, Action::Type::SetDeadline), "Start arms ring timeout");
         Check(m.State() == CallState::Dialing, "starts dialing");
 
+        Check(m.MatchesInviteResponse(Final(m.CallId(), 403, "Forbidden")), "current INVITE response");
+        Check(!m.MatchesInviteResponse(Final("other", 403, "Forbidden")), "other call ignored");
+        Check(!m.MatchesInviteResponse(Cseq(Final(m.CallId(), 403, "Forbidden"), 2)), "other INVITE ignored");
+
         // 100 Trying: nothing changes
         auto a100 = m.OnInviteResponse(Final(m.CallId(), 100, "Trying"));
         Check(a100.empty(), "100 Trying is a no-op");

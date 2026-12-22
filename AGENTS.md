@@ -1484,7 +1484,9 @@ The card test imports Imsd. The bearer and xfrm tests use `gio-2.0`.
 Run the xfrm test through `sh tests/MtkSoc/test-pipe /path/to/test-xfrm`
 to substitute a private pipe reader for iproute2. Run the other four
 directly. The tests use synthetic messages, isolated socket pairs and
-fake network operations. They need no system bus or modem.
+fake network operations. They need no system bus or modem. The RTP
+test also runs a private policy listener for the successful exchange,
+bad replies, missing approval and revocation.
 
 The following modes access hardware. As root, `imsd --check-usim` probes
 the plugin without sending an AKA challenge. The other modes require the
@@ -2400,6 +2402,31 @@ IPsec entries, restores the link and releases the bearer. This backend
 does not persist credentials for warm resume. It sends IPsec state
 definitions over stdin to keep keys out of process arguments.
 
+**Optional media policy.** With `MT6293_RTP_POLICY=1`, imsd contacts
+a root-owned firewall service at `/run/imsd/rtp-policy` (mode 0600,
+AF_UNIX SOCK_SEQPACKET) after connecting the UDP socket and before
+starting the media worker. imsd checks its peer credentials. The
+listener should verify imsd's UID and PID via SO_PEERCRED, check the
+addresses and ports against its own policy and authorize only that
+flow on the dedicated IMS interface. Every message occupies one ASCII
+packet with single spaces between fields and no line ending or NUL.
+
+1. imsd sends `OPEN <local IPv6> <local port> <remote IPv6> <remote port>`.
+   Addresses are unbracketed. The local port is 50004.
+2. The listener has three seconds to install the rule and reply `OK`.
+   Every other reply, timeout or disconnect refuses media and ends the
+   call. The connection stays open until the worker exits. The listener
+   should remove its rules on EOF, failure or termination.
+3. imsd-media inherits the connection and reports
+   `RTP <codec> <tx> <rx> <mic> <played>` about twice per second. The
+   codec is `AMR-WB`, `AMR`, `PCMA` or `PCMU`. The counters are cumulative
+   unsigned decimals for successfully sent audio packets, received RTP
+   packets of the negotiated audio type, packets sent from the microphone
+   path and decoded frames written to the playback pipe. DTMF packets are
+   excluded. Audio packets can carry silence. The counters alone cannot
+   establish intelligible speech. No further listener commands are
+   accepted. Closing the connection or blocking reports ends the leg.
+
 ### 7.7 Runtime files
 
 | Path | Written by | Content |
@@ -2407,6 +2434,7 @@ definitions over stdin to keep keys out of process arguments.
 | `/etc/imsd.env` | the admin | configuration (§10), none required since 1.0.0 where discovery finds a P-CSCF (§7.3): `PCSCF=` overrides what discovery found, and names the P-CSCF where discovery is skipped or finds none; the file's existence changes nothing. Before 1.0.0 the apk's drop-in `ConditionPathExists=/etc/imsd.env` made it the switch for the whole unit (§9.2) |
 | `/run/imsd/` | systemd | Private runtime directory (0700), locked for the lifetime of an MT6293 session. |
 | `/run/imsd/at-bearer` | imsd | Exact bearer object path for AT activation during Connect. |
+| `/run/imsd/rtp-policy` | local firewall service | Optional root-only socket for per-call RTP approval and counters (§7.6). |
 | `/run/imsd/activate` | imsd | Optional Gen93 activation socket. Only the pinned ModemManager process may request this bearer. |
 | `/run/imsd/registration`, `/run/imsd/holds` | imsd | Fixed registration milestones and SIP response codes, and the MT6293 recovery schedule. |
 | `/run/mt6293-ims/card` | MediaTek SoC plugin | Root-only sequenced packet socket for USIM selection and authentication. |
@@ -2432,6 +2460,11 @@ Failures report `MT6293 IMS session failed`, `IMS bearer or link lost`,
 `IMS engine stopped with an error`, `cannot establish IMS media route`,
 `IMS media or IPsec cleanup incomplete` or `IMS bearer cleanup incomplete`.
 The private registration file in §7.7 records the SIP milestones.
+With media policy enabled, look for `INVITE response <code>` (the current
+outgoing transaction only), `negotiated codec <name>`, `invalid media answer`,
+`RTP authorization failed` or `imsd-media: RTP policy lost`. A malformed
+configuration produces `invalid MT6293_RTP_POLICY`. The worker reports
+`imsd-media: no audio session` if it cannot resolve the requested user.
 
 Lines the operator (and the scripts) look for, all prefixed `imsd: `:
 

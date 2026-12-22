@@ -55,6 +55,12 @@ and `RTP_PORT`. It disables SIP and media dumps. The link closes on loss
 of the original modem service, bearer, address or preferred prefix lifetime.
 It does not renew the prefix.
 
+For a firewall that requires per-call authorization, set
+`MT6293_RTP_POLICY=1` and provide a local policy service following
+AGENTS.md §7.6. imsd will wait for approval of the negotiated UDP flow
+before starting media. A missing or disconnected policy service ends
+the call. Leave the option off if no policy service is installed.
+
 ## Install and configure
 
 For automatic updates add the Catcrafts Alpine repository. Note this does also pull in other packages.
@@ -112,6 +118,7 @@ Configuration is environment variables in `/etc/imsd.env`, none are required.
 | Variable | Default | Meaning |
 |---|---|---|
 | `IMSD_BACKEND` | `qmi` | Select `qmi` or `mtk-soc`. The legacy name `mt6293` remains valid. |
+| `MT6293_RTP_POLICY` | `0` | Set to `1` to require local firewall approval, report media counters over the private connection and log numeric INVITE responses and the selected codec. |
 | `PCSCF` | *(the first of `PCSCF_DISCOVERED`)* | P-CSCF address (IPv6), exactly one — not a comma-separated list — in RFC 5952 §4 form (lowercase, leading zeros dropped, the longest zero run compressed, no brackets — what `ip` prints for a plain IPv6 address; an IPv4-mapped address only as hex, `::ffff:a00:1` — the dotted spelling RFC 5952 §5 and `ip` use for it is refused); upper case, leading zeros, an uncompressed run or brackets are refused at start with the spelling to use (in the packaged unit the bring-up script refuses brackets first, with the rule), a dotted-quad tail with the rule; before 1.0.0 an upper-case, zero-padded or uncompressed `PCSCF=` matched no SA in `ip xfrm`'s text and registered fresh at every restart — an upgraded phone with such a setting stops at start with the spelling to use. Set, it wins over `PCSCF_DISCOVERED`. It is where a fresh registration goes; a registration resumed from the kernel's SAs stays on the P-CSCF it was made to until its next fresh registration. With neither this nor `PCSCF_DISCOVERED` there is no fresh registration: a phone with nothing to resume idles (`idle: no P-CSCF …`), unless a resume failed with its pair still resumable, or the reader did not answer (`PCSCF_DISCOVERY=failed`): those exit non-zero for systemd's restart |
 | `PCSCF_DISCOVERED` | *(from the PDN's PCO)* | the IPv6 P-CSCF list the network put in the ims PDN's PCO, comma-separated in the order the modem reports it; the first entry `CanonicalIp6` accepts is used when `PCSCF` is unset. The packaged service gets it via `/run/imsd.env` from `ims-pdn-up.sh`, which reads it from the modem with `imsd-pcscf` (at most eight; it routes the first; imsd routes the P-CSCF it uses — the fresh target, the resumed SA peer — itself as well); entries `CanonicalIp6` does not read — an IPv4 address, a name, an IPv6 literal with a zone or a dotted-quad tail (an IPv4-mapped entry in hex only) — are ignored (logged by the engine when the daemon goes on to register); `PCSCF_DISCOVERY=found|none|failed|skipped` beside it says how the list came to be — `failed` (the reader did not answer) makes a daemon with nothing to resume exit 1 for the restart instead of idling. In `/etc/imsd.env` it is a bench seam |
 | `IMSD_PCSCF` | `/usr/libexec/imsd-pcscf` | the P-CSCF reader `ims-pdn-up.sh` runs — a bench seam (the mock bench's fake reader; a stub through a unit drop-in on the dev phone), from the environment |

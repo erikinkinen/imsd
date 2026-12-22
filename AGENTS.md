@@ -2357,6 +2357,14 @@ media starts (`audio session: …`), `imsd-media` once per call. An `imsd-media`
 by an imsd older than 0.3.10 while an upgrade replaces it) tries the
 account `user`, its old default.
 
+`IMSD_AUDIO_REMOTE` selects a PipeWire server for both the seat socket
+check and the helpers. `IMSD_AUDIO_SOURCE` and `IMSD_AUDIO_SINK` pin the
+corresponding helper with `--target`. The stream properties disable
+fallback, moves and reconnection in WirePlumber. The daemon and media
+worker validate the names with `implementations/pipewire-targets.hpp`
+before use. The media self-test checks both command lines and rejects
+unsafe names.
+
 ### MediaTek SoC bearer ownership
 
 With `IMSD_BACKEND=mtk-soc` (legacy `mt6293`), both QMI pre-start scripts
@@ -2414,6 +2422,9 @@ definitions over stdin to keep keys out of process arguments.
 | `$XDG_STATE_HOME/imsd/` (else `~/.local/state/imsd/`), `$XDG_RUNTIME_DIR/imsd.holds` (else `/tmp/imsd.holds`) | imsd | the same files for a non-root (`--session`) run |
 
 ### 7.8 Journal vocabulary
+
+`invalid PipeWire node or remote name` indicates a configuration error
+in the optional audio targets or remote server name.
 
 MT6293 suppresses the detailed logs below. Look for `MT6293 IMS bearer ready`,
 `IMS registration active` or `inactive`, and `MT6293 IMS bearer released`.

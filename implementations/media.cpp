@@ -43,6 +43,7 @@ Usage: imsd-media <local-ip> <rtp-port> <remote-ip> <remote-port> <pt> <secs> <o
                                 frequency pairs)
 Env: CODEC MIC PLAY GAIN PLAY_GAIN AMR_MODE DTX MEDIA_TIMEOUT RTP_DUMP
 OCTET_ALIGN AUDIO_USER MIC_SRC PCM_DUMP DTMF_PT DTMF_RX_PT
+IMSD_AUDIO_SOURCE IMSD_AUDIO_SINK IMSD_AUDIO_REMOTE
 (OCTET_ALIGN=0 selects RFC 4867 bandwidth-efficient payloads both ways; the
 daemon sets it from the negotiated SDP — 1 is the default/legacy behavior.
 AMR_MODE is the encoder mode of whichever AMR codec is active; default 2
@@ -71,6 +72,8 @@ capture, or .stats sidecar is used on this path.
 #include <unistd.h>
 
 import std;
+
+#include "pipewire-targets.hpp"
 
 namespace {
 
@@ -499,9 +502,11 @@ const AudioSession& Session() {
 // `toChild` true = we write the child's stdin (pw-play); false = we read its
 // stdout (pw-record). Returns {pid, fd}.
 struct Child { pid_t pid = -1; int fd = -1; };
-Child SpawnPw(bool play, bool toChild, int rate) {
+Child SpawnPw(bool play, bool toChild, int rate, const imsd::PipeWireTargets& targets) {
     int pipefd[2];
-    if (pipe(pipefd) != 0) return {};
+    // The two workers start concurrently. Never leave a copy of the
+    // other's pipe in a helper, or it can keep a disconnected route alive.
+    if (pipe2(pipefd, O_CLOEXEC) != 0) return {};
     std::vector<std::string> argv;
     if (geteuid() == 0) {
         const AudioSession& session = Session();
@@ -512,8 +517,10 @@ Child SpawnPw(bool play, bool toChild, int rate) {
     const char* tool = play ? "pw-play" : "pw-record";
     const char* lat = play ? "40ms" : "20ms";
     std::string rateStr = std::to_string(rate);
-    for (const char* a : {tool, "--raw", "--rate", rateStr.c_str(), "--channels", "1", "--format", "s16", "--latency", lat, "-"})
+    for (const char* a : {tool, "--raw", "--rate", rateStr.c_str(), "--channels", "1", "--format", "s16", "--latency", lat})
         argv.emplace_back(a);
+    targets.Append(argv, play);
+    argv.emplace_back("-");
     pid_t pid = fork();
     if (pid == 0) {
         if (toChild) { dup2(pipefd[0], STDIN_FILENO); }
@@ -767,6 +774,24 @@ struct PktItem { std::uint32_t ts; std::vector<std::uint8_t> payload; bool event
 // the RFC 4733 telephone-event payload bytes, every keypad character's
 // event code, every event's Q.23 frequency pair and no tone past D.
 int SelfTest() {
+    imsd::PipeWireTargets targets{"call.mic", "call.audio", "call-graph"};
+    if (!targets.Valid()) return 1;
+    for (bool play : {false, true}) {
+        std::vector<std::string> args;
+        imsd::PipeWireTargets{}.Append(args, play);
+        if (!args.empty()) return 1;
+        targets.Append(args, play);
+        if (args != std::vector<std::string>{"--remote", "call-graph", "--properties",
+                "node.dont-fallback=true node.dont-reconnect=true node.dont-move=true",
+                "--target", play ? "call.audio" : "call.mic"}) return 1;
+    }
+    for (auto bad : {"../other", "-v", "other graph", "other/graph", "test\n", "x=y"}) {
+        if (imsd::PipeWireTargets{bad, "", ""}.Valid() || imsd::PipeWireTargets{"", bad, ""}.Valid() ||
+            imsd::PipeWireTargets{"", "", bad}.Valid()) return 1;
+    }
+    if (imsd::PipeWireTargets{"0", "", ""}.Valid() || imsd::PipeWireTargets{"", "", std::string(128, 'a')}.Valid())
+        return 1;
+
     // One CSRC, one 32-bit extension word, one payload byte and two bytes of padding.
     std::array<std::uint8_t, 27> pkt{};
     pkt[0] = 0xb1; pkt[19] = 1; pkt[24] = 0x42; pkt[26] = 2;
@@ -870,6 +895,11 @@ int SelfTest() {
 
 int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--selftest") return SelfTest();
+    const auto targets = imsd::PipeWireTargets::Environment();
+    if (!targets.Valid()) {
+        std::println(std::cerr, "imsd-media: invalid PipeWire node or remote name");
+        return 2;
+    }
     const bool connected = argc >= 2 && (std::string_view(argv[1]) == "--connected-udp" ||
                                           std::string_view(argv[1]) == "--mt6293");
     int sock = -1, pt = 0, rPort = 0;
@@ -968,7 +998,7 @@ int main(int argc, char** argv) {
                     return;
                 }
             } else {
-                Child rec = SpawnPw(false, /*toChild=*/false, rate);
+                Child rec = SpawnPw(false, /*toChild=*/false, rate, targets);
                 if (rec.pid < 0) return;
                 fd = rec.fd;
                 pid = rec.pid;
@@ -1022,7 +1052,7 @@ int main(int argc, char** argv) {
     if (play || pcmDump) {
         if (!amr || dec.Open(codec)) {
             if (play) {
-                playCh = SpawnPw(true, /*toChild=*/true, rate);
+                playCh = SpawnPw(true, /*toChild=*/true, rate, targets);
                 playOn = playCh.pid >= 0;
             }
             decodeOn = playOn || pcmDump;

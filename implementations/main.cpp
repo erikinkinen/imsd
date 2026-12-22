@@ -64,6 +64,7 @@ import ImsdBus;
 #include "mtk/backend.hpp"
 #include "mtk/card.hpp"
 #include "network/xfrm.hpp"
+#include "pipewire-targets.hpp"
 
 namespace {
 
@@ -261,7 +262,9 @@ AudioSession ResolveAudioSession() {
     if (sess.rc != 0 || name.empty() || err != std::errc{} || end != uid.data() + uid.size()) { s.how = std::format("seat0 session {} not readable", id); return s; }
     if (!cls.starts_with("user")) { s.how = std::format("seat0 session {} is {}'s {} session, nobody logged in", id, name, cls); return s; }
     std::error_code ec;
-    if (!std::filesystem::exists(std::format("/run/user/{}/pipewire-0", u), ec)) { s.how = std::format("seat0 session {} ({}) has no PipeWire socket in /run/user/{}", id, name, u); return s; }
+    std::string remote = EnvOr("IMSD_AUDIO_REMOTE", "");
+    if (remote.empty()) remote = "pipewire-0";
+    if (!std::filesystem::exists(std::format("/run/user/{}/{}", u, remote), ec)) { s.how = std::format("seat0 session {} ({}) has no PipeWire socket in /run/user/{}", id, name, u); return s; }
     s.name = name; s.uid = u; s.how = std::format("logind seat0 session {}", id);
     return s;
 }
@@ -4359,6 +4362,10 @@ int main(int argc, char** argv) {
     if (argc > 2 || (!NativePdn && backend != "qmi") ||
         (argc == 2 && !(probe || (NativePdn ? transport || check || gen93 : session)))) {
         std::println(std::cerr, "imsd: invalid backend or option");
+        return 2;
+    }
+    if (!imsd::PipeWireTargets::Environment().Valid()) {
+        std::println(std::cerr, "imsd: invalid PipeWire node or remote name");
         return 2;
     }
     if (argv[0]) {

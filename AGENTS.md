@@ -2412,7 +2412,8 @@ flow on the dedicated IMS interface. Every message occupies one ASCII
 packet with single spaces between fields and no line ending or NUL.
 
 1. imsd sends `OPEN <local IPv6> <local port> <remote IPv6> <remote port>`.
-   Addresses are unbracketed. The local port is 50004.
+   Addresses are unbracketed. The remote SDP literal is normalized with
+   inet_ntop before routing and authorization. The local port is 50004.
 2. The listener has three seconds to install the rule and reply `OK`.
    Every other reply, timeout or disconnect refuses media and ends the
    call. The connection stays open until the worker exits. The listener

@@ -28,6 +28,10 @@ public:
     Media& operator=(const Media&) = delete;
     ~Media();
 
+    // SDP can spell the same endpoint several ways. Use one address for
+    // the local-address check, the routing policy and the firewall request.
+    static std::string SdpPeer(const std::string& text);
+
     // The link outlives the policy. The caller owns the returned descriptor,
     // inherited only by the media child, and calls Close after reaping it.
     int Open(const Link& link, const std::string& local, const std::string& peer, int port);

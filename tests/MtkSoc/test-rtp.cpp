@@ -23,6 +23,7 @@ using imsd::mtk_soc::link::Args;
 using imsd::mtk_soc::link::Address;
 constexpr char Local[] = "2001:db8:1::1";
 constexpr char Peer[] = "2001:db8:2::1";
+constexpr char ExpandedPeer[] = "2001:0DB8:0002:0000:0000:0000:0000:0001";
 
 void Check(bool ok, const char* message) {
     if (!ok) throw std::logic_error(message);
@@ -43,7 +44,9 @@ void Firewall() {
     char dir[] = "/tmp/imsd-rtp-XXXXXX";
     Check(mkdtemp(dir) != nullptr, "tempdir");
     const std::string path = std::string(dir) + "/gate";
-    auto request = [&](RtpPolicy& gate) { return gate.Request(Local, 50004, Peer, 23000, path.c_str()); };
+    auto request = [&](RtpPolicy& gate) {
+        return gate.Request(Local, 50004, Media::SdpPeer(ExpandedPeer), 23000, path.c_str());
+    };
     RtpPolicy missing;
     Check(!request(missing), "absent listener");
     Fd server(socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0));
@@ -171,10 +174,11 @@ void Exercise(std::string_view failure) {
             Refused([&] { media.Open(link, Local, Peer, port); });
         for (const char* peer : {"::1", "::", "::ffff:192.0.2.1", "fe80::4", Local})
             Refused([&] { media.Open(link, Local, peer, 23000); });
+        Refused([&] { media.Open(link, Local, Media::SdpPeer("2001:DB8:1::01"), 23000); });
         Check(changes.empty() && fd == -1, "invalid endpoint modified link");
 
         if (failure == "ok" || failure == "lost" || failure == "delete" || failure == "destructor") {
-            int sock = media.Open(link, Local, Peer, 23000);
+            int sock = media.Open(link, Local, Media::SdpPeer(ExpandedPeer), 23000);
             Check(sock == fd && connected && fcntl(fd, F_GETFD) == FD_CLOEXEC, "socket ownership");
             Refused([&] { media.Open(link, Local, Peer, 23000); });
             close(sock);
@@ -200,6 +204,10 @@ void Exercise(std::string_view failure) {
 } // namespace
 
 int main() {
+    Check(Media::SdpPeer(ExpandedPeer) == Peer, "expanded IPv6 peer");
+    for (const char* bad : {"::1", "::", "fe80::1", "ff02::1", "192.0.2.1", "2001:db8::1%1", "[2001:db8::1]"})
+        Refused([&] { Media::SdpPeer(bad); });
+    Refused([] { Media::SdpPeer(std::string(Peer) + '\0' + "tail"); });
     Firewall();
     for (auto failure : {"ok", "priority", "lookup busy", "table busy", "bind", "route", "rule",
                          "device", "source", "table", "missing", "multiple", "connect", "lost",

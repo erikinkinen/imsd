@@ -73,7 +73,7 @@ std::unique_ptr<MediaLaunch> Session::PrepareMedia(const engine::MediaLeg& leg,
     if (policy_) std::println(std::cerr, "imsd: negotiated codec {}", leg.codec);
     std::string peer;
     try {
-        peer = leg.remoteIp;
+        peer = Media::SdpPeer(leg.remoteIp);
         launch->socket = launch->rtp.fd = mediaRoute_.Open(network, local, peer, leg.remotePort);
     } catch (const std::exception&) {
         std::println(std::cerr, "imsd: cannot establish IMS media route");

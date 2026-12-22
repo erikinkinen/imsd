@@ -42,6 +42,13 @@ Media::Media(Profile profile, System ops) : profile_(std::move(profile)), sys_(s
 
 Media::~Media() { Close(); }
 
+std::string Media::SdpPeer(const std::string& text) {
+    Require(text.find('\0') == std::string::npos);
+    const auto addr = Endpoint(text, 0).sin6_addr;
+    Require(link::Unicast(addr));
+    return link::Address(addr);
+}
+
 int Media::Open(const Link& link, const std::string& local, const std::string& peer, int port) {
     Require(!link_ && link.Usable());
     Require(port >= 1024 && port <= 65535 && local != peer &&

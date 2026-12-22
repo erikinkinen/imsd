@@ -10,6 +10,10 @@ imsd implements the whole IMS client in userspace instead wired into
 PipeWire so a stock mobile dialer like Plasma Dialer or GNOME Calls under Phosh
 can place and receive real VoLTE calls on a commercial network.
 
+For reliable call progress, imsd recognizes `100rel` in a list or on a
+separate SIP `Require` line. It acknowledges reliable provisional
+responses with PRACK and supports reliable ringing on incoming calls.
+
 Calls verified by community members to be fully working:
 
 | Device | OS | Carrier |

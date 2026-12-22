@@ -45,6 +45,13 @@ namespace {
 }
 
 int main() {
+    {
+        constexpr auto fields = "Require: timer\r\nrEQuiRe: foo,\t100Rel , precondition\r\n\r\n";
+        Check(RequiresOption(fields, "100rel") && RequiresOption(fields, "precondition"), "second Require row and mixed list");
+        Check(RequiresOption(fields, "timer") && !RequiresOption(fields, ""), "first option and empty query");
+        Check(!RequiresOption("Require: x100rel, 100rel-v2\r\n", "100rel"), "Require tags must match in full");
+        Check(!RequiresOption("Supported: 100rel\r\n\r\nRequire: 100rel\r\n", "100rel"), "ignore Supported and body");
+    }
     // ---- Status
     Check(Status(Resp200) == 200, "Status parses 200");
     Check(Status("SIP/2.0 183 Session Progress\r\n\r\n") == 183, "Status parses 183");

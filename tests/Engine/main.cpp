@@ -261,6 +261,16 @@ namespace {
 int main() {
     Context c = MakeCtx();
 
+    {
+        imsd::util::Rng rng(101);
+        CallMachine m(c, rng, "split", "lab", 50004, false);
+        m.Start();
+        std::string msg = R183(m.CallId());
+        msg.insert(msg.find("Require:"), "Require: timer\r\n");
+        Check(Sent(m.OnInviteResponse(msg), "PRACK ") != nullptr, "100rel on the second Require row");
+        Check(!Sent(m.OnInviteResponse(msg), "PRACK "), "one PRACK per RSeq with repeated Require");
+    }
+
     // ---- full answered call: INVITE -> 100 -> 183(rel)+PRACK -> 200 -> ACK
     //      + media -> far-end hangup
     {
@@ -670,6 +680,18 @@ int main() {
         const Action* t = Find(ab, Action::Type::State);
         Check(t && t->reason == "remote-hangup", "remote BYE -> remote-hangup");
         Check(m.Terminated(), "terminated");
+    }
+
+    {
+        imsd::util::Rng rng(102);
+        CallMachine m(c, rng, "multi", IncomingInvite{MtInvite("Require: timer\r\nRequire: foo, 100rel\r\n")}, 50004);
+        auto rsp = m.OnInvite();
+        auto ringing = Responded(rsp, "SIP/2.0 180 Ringing");
+        Check(ringing && ringing->text.contains("RSeq: 1\r\n"), "second Require row makes incoming 180 reliable");
+        CallMachine n(c, rng, "partial", IncomingInvite{MtInvite("Require: x100rel\r\n")}, 50004);
+        rsp = n.OnInvite();
+        ringing = Responded(rsp, "SIP/2.0 180 Ringing");
+        Check(ringing && !ringing->text.contains("RSeq:"), "unrelated extension leaves 180 ordinary");
     }
 
     // ---- reliable 180 when the caller requires 100rel; PRACK answered

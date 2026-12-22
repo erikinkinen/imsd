@@ -193,6 +193,22 @@ export namespace imsd::sip {
         return out;
     }
 
+    // RFC 3261 sections 7.3.1 and 20.32 allow the Require option tags
+    // to span several rows, each with its own comma-separated list.
+    bool RequiresOption(std::string_view msg, std::string_view tag) {
+        if (tag.empty()) return false;
+        for (auto row : Headers(msg, "Require")) {
+            while (!row.empty()) {
+                auto comma = row.find(',');
+                auto token = Trim(row.substr(0, comma));
+                if (token.size() == tag.size() && IEqualsPrefix(token, tag)) return true;
+                if (comma == std::string_view::npos) break;
+                row.remove_prefix(comma + 1);
+            }
+        }
+        return false;
+    }
+
     // `msg` without its `name:` header lines: every line of the header
     // section on which Headers would find the name, long or compact
     // (MatchHeaderLine), is left out, and the other lines and the body stay

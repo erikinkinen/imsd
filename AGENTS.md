@@ -2152,6 +2152,12 @@ sent, emit this D-Bus state change, arm this deadline). States and reasons are t
 `outgoing` / `incoming` / `accepted` / `local-hangup` / `remote-hangup` /
 `refused-or-busy` / `error`.
 
+For reliable provisional responses, `sip::RequiresOption` checks each
+comma-separated option in every Require row (RFC 3261 §7.3.1 and §20.32).
+A second row containing `100rel` triggers PRACK on an outgoing dialog
+and reliable ringing on an incoming dialog. A longer extension name
+containing that string has no effect.
+
 - Outgoing: INVITE with the SDP offer (AMR-WB + AMR + telephone-event by
   default; `CODECS` restricts and orders; `PRECOND=1` adds IR.92
   preconditions), reliable 18x with PRACK, 2xx ACK and media start, CANCEL

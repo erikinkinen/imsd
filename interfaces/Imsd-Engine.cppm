@@ -557,10 +557,9 @@ export namespace imsd::engine {
                 return a;
             }
             a.push_back(Respond(imsd::msg::BuildInviteResponse(ctx_, invite_, 100, "Trying", d_.itag)));
-            std::string require(imsd::sip::Header(invite_, "Require").value_or(""));
-            if (require.contains("precondition")) a.push_back(LogAct("caller requires preconditions; answering without them"));
+            if (imsd::sip::RequiresOption(invite_, "precondition")) a.push_back(LogAct("caller requires preconditions; answering without them"));
             std::vector<std::string> extra;
-            if (require.contains("100rel")) {
+            if (imsd::sip::RequiresOption(invite_, "100rel")) {
                 extra.push_back("Require: 100rel");
                 extra.push_back("RSeq: 1");
             }
@@ -624,8 +623,7 @@ export namespace imsd::engine {
                     a.push_back(StateAct("outgoing"));
                 }
                 auto rseq = imsd::sip::Header(msg, "RSeq");
-                std::string require = std::string(imsd::sip::Header(msg, "Require").value_or(""));
-                if (rseq && require.contains("100rel") && !pracked_.contains(std::string(*rseq))) {
+                if (rseq && imsd::sip::RequiresOption(msg, "100rel") && !pracked_.contains(std::string(*rseq))) {
                     pracked_.insert(std::string(*rseq));
                     std::array<std::string, 1> extra = {
                         std::format("RAck: {} {} INVITE", *rseq, d_.invCseq)};

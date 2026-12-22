@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright (C) 2026 Catcrafts®
 [Unit]
 Description=Userspace IMS/VoLTE daemon (SIP register + calls over the ims PDN)
-# needs the ims PDN (multiplexed netdev + global v6) — ims-pdn-up.sh
-# creates/connects the bearer through ModemManager and configures the netdev
+# The QMI backend uses ims-pdn-up.sh. With IMSD_BACKEND=mtk-soc both
+# pre-start scripts exit immediately and imsd owns the bearer.
 After=ModemManager.service network.target
 Wants=ModemManager.service
 
@@ -29,6 +29,8 @@ TimeoutStartSec=900
 # — PCSCF= overrides discovery.
 EnvironmentFile=-/run/imsd.env
 EnvironmentFile=-/etc/imsd.env
+RuntimeDirectory=imsd
+RuntimeDirectoryMode=0700
 # registration state (imsreg.state) + media stats live here
 StateDirectory=imsd
 # 0700: the store of received texts lives under it, and even the store's mtime would
@@ -40,7 +42,8 @@ ExecStart=/usr/bin/imsd
 # a registered imsd whose PDN address left the netdev
 Restart=on-failure
 RestartSec=120
-# SIGTERM: engine keeps the SA + registration state for the next resume
+# QMI retains the SA for resume. Allow time for Disconnect/DeleteBearer
+# in a service override when using the MediaTek SoC backend.
 KillMode=mixed
 TimeoutStopSec=10
 

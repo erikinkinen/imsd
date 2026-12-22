@@ -17,6 +17,18 @@ struct Subscription {
 struct MediaLaunch {
     virtual ~MediaLaunch() = default;
     std::vector<std::string> argv;
+    int socket = -1;
+    int policy = -1;
+};
+
+// A managed session keeps its address, proxy list and selected modem
+// valid for the lifetime of the engine. A preconfigured link has no owner here.
+class ManagedBearer {
+public:
+    virtual ~ManagedBearer() = default;
+    virtual const std::string& Address() const = 0;
+    virtual const std::vector<std::string>& Servers() const = 0;
+    virtual bool Healthy() const = 0;
 };
 
 class Backend {
@@ -34,6 +46,10 @@ public:
     virtual std::unique_ptr<MediaLaunch> PrepareMedia(const engine::MediaLeg& leg,
         const std::string& binary, const std::string& local, int port, const std::string& output,
         const std::atomic<bool>& stopping) = 0;
+    // A daemon-owned PDN is torn down at exit and has no warm state.
+    virtual ManagedBearer* Managed() { return nullptr; }
+    virtual bool MediaPolicy() const { return false; }
+    virtual bool CloseMedia() { return true; }
 };
 
 } // namespace imsd

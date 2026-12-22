@@ -205,9 +205,17 @@ extern "C" Configuration CrafterBuildProject(std::span<const std::string_view> a
     cfg.dependencies = { Core.get(), Bus.get() };
     {
         std::array<fs::path, 0> ifaces = {};
-        std::array<fs::path, 5> impls = {
+        std::array<fs::path, 13> impls = {
             "implementations/main",
+            "implementations/mm/bearer",
             "implementations/mm/subscriber",
+            "implementations/mtk/backend",
+            "implementations/mtk/bearer",
+            "implementations/mtk/card",
+            "implementations/mtk/gen93",
+            "implementations/network/link",
+            "implementations/network/rtp",
+            "implementations/network/xfrm",
             "implementations/process",
             "implementations/qcom/backend",
             "implementations/qcom/card",

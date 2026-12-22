@@ -26,7 +26,7 @@ carrying an RP-DATA, a store, the Messaging interface —
 and GNOME Mobile — places and receives real VoLTE calls on a commercial
 network through it.
 
-It talks to the modem through ModemManager (`mmcli`) and `qmicli` over QRTR
+The Qualcomm backend talks to the modem through ModemManager (`mmcli`) and `qmicli` over QRTR
 (the AKA run and the read of an ISIM's identity files go through UIM logical
 channels) and, for the P-CSCF list
 the network put in the ims PDN's PCO, through its own QMI WDS client
@@ -35,7 +35,9 @@ installs its security
 associations with `ip xfrm`, and plays and records audio with the PipeWire
 tools (`pw-play`, `pw-record`). In practice that means a Qualcomm modem on a
 mainline kernel with working WWAN/ModemManager integration, kernel ESP, and
-PipeWire. The verified device/carrier combinations are in the README.
+PipeWire. The MediaTek backend instead uses a ModemManager bearer,
+a private card socket and the selected platform's management interface.
+See the README for backend selection and tested configurations.
 
 ## 2. Repository layout
 
@@ -53,6 +55,12 @@ PipeWire. The verified device/carrier combinations are in the README.
 | `interfaces/Imsd-Engine.cppm` | `imsd::engine` — the decisions as pure reducers: `CallMachine` (one call's dialog, returning `Action`s for the shell), `RegRecovery` (the registration recovery policy, §7.4) and, since 1.2.0, SMS over IP (§7.9): `SmsOutbound` (one short message of ours on its way to the service centre, segment by segment, since 1.2.1 a segment that gets no answer, or an RP-ERROR with cause 41, sent once more with TP-RD set — TS 23.040 9.2.3.6 —, returning `SmsAction`s) and `OnSmsMessage` (what an inbound MESSAGE outside a call's dialog leads to: its final, the message or status report it delivered, the delivery report to send), and `RecentTransactions` (an inbound request's retransmission — the same Call-ID, CSeq and Via branch within 32 s (`TimerJ`), the branch being the value of the first `branch=` of its first Via row and a request with none or an empty one never matched — answered with the same final and not handled again) and, since 1.2.1, `RecentSubmissions` (the Call-IDs of the MESSAGEs our submissions went out in, an hour each, by which a submit report for one that is no longer in flight is known for ours — TS 24.341 5.3.1.2); `SameRecipient` and `StatusReportBook`, a status report's match to the message that asked for one — TP-MR and recipient — and its word for the whole message, with `SmsWordOrder`, the order of a message's words: the submission's first, a report's held until then (§7.9); `RunToken`, `SentSmsId` and `ReceivedSmsId`, the ids (§8.4); `StoredSms` with `FormatStoredSms`/`ParseStoredSms`, the record codec of the received-message store, and `StoredSmsBefore`, `List`'s order. Since 1.2.5 also `WakeAt`: when the phone has to be awake for imsd (§7.10). |
 | `interfaces/Imsd-Qmi.cppm` | `imsd::qmi` — the QMI WDS request bytes `imsd-pcscf` sends (Bind Mux Data Port, Set IP Family, Get Packet Service Status, Get Current Settings, Get Profile Settings), the message/TLV parser, the P-CSCF list readers (0x22 flag, 0x23 IPv4, 0x24 FQDN, 0x2E IPv6 — the last one libqmi does not model). |
 | `interfaces/ImsdBus.cppm` | `imsd::bus` — the polkit gate in front of call control and messaging (`Gated`'s `Action` parameter names the action), shared by imsd and imsd-ofonod. GLib, so outside `imsd-core`. |
+| `implementations/mm/` | Shared ModemManager access and ownership checks. |
+| `implementations/network/` | IPv6 link management, media routes and XFRM installation. |
+| `implementations/mtk/` | MediaTek backend, bearer policy and USIM transport. |
+| `implementations/mtk/gen93.cpp` | Optional Gen93 management transport, independent of GLib. |
+| `implementations/mtk/mt6293.hpp` | The MT6293 driver match, private endpoints and verified CCMNI layout. |
+| `tests/MtkSoc/` | Offline tests of the USIM socket, GDBus bearer, Gen93 controls, IPv6 setup and rollback, RTP policy and IPsec pipe. |
 | `implementations/backend.hpp` | Daemon interface for subscriber identity, authentication, SMS settings and media setup. Keep shell commands and GDBus outside the pure core. |
 | `implementations/qcom/` | QMI card access, link defaults, media arguments and the standalone P-CSCF reader. |
 | `implementations/mm/subscriber.cpp` | Read the primary subscription with mmcli when the backend has no selected object. |
@@ -1466,6 +1474,28 @@ Rules:
 - `imsd --session` and `imsd-ofonod --session` own their names on the session
   bus for development without root, polkit or a phone (§8.3).
 
+### Testing MediaTek SoC
+
+Build each `tests/MtkSoc/test-*.cpp` with assertions enabled and
+`-Iimplementations` using the daemon compiler and standard library.
+Link the tests with the compiled daemon objects under `mm/`, `mtk/` and
+`network/`, the process helper, `imsd-core` and `gio-2.0`.
+The card test imports Imsd. The bearer and xfrm tests use `gio-2.0`.
+Run the xfrm test through `sh tests/MtkSoc/test-pipe /path/to/test-xfrm`
+to substitute a private pipe reader for iproute2. Run the other four
+directly. The tests use synthetic messages, isolated socket pairs and
+fake network operations. They need no system bus or modem.
+
+The following modes access hardware. As root, `imsd --check-usim` probes
+the plugin without sending an AKA challenge. The other modes require the
+MediaTek SoC settings in the README and a root-owned 0700 runtime directory.
+Stop the service before using them. `--check-transport` exercises the
+optional Gen93 management transport up to the USIM notification.
+`--check-bearer` connects, configures IPv6, releases the bearer and checks
+for an idle modem without sending SIP. `--gen93` selects the optional
+Gen93 activation path for a live session. Normal startup uses AT activation
+through the plugin and leaves debugfs alone.
+
 ## 6. Code style
 
 No linter since 1.2.0: the Catcrafts house-style rules (Crafter.LintRules)
@@ -2327,11 +2357,52 @@ media starts (`audio session: …`), `imsd-media` once per call. An `imsd-media`
 by an imsd older than 0.3.10 while an upgrade replaces it) tries the
 account `user`, its old default.
 
+### MediaTek SoC bearer ownership
+
+With `IMSD_BACKEND=mtk-soc` (legacy `mt6293`), both QMI pre-start scripts
+exit immediately. `mtk/platform.hpp` selects one verified profile for
+the lifetime of the daemon. `mtk/mt6293.hpp` supplies the kernel
+driver, CCMNI layout, control path and management protocol. Both the
+`mtk-soc` plugin and the earlier `mtk` plugin require `mt6763-md1` in the
+driver list, checked at setup and throughout the session. Tests reject an
+unsupported driver or plugin before the first card probe and check for
+changes during a session.
+`mtk/gen93.cpp` handles optional management commands. The normal AT path
+does not read the driver's debugfs files. The media worker accepts
+`--connected-udp` and the legacy `--mt6293` for a connected socket.
+
+The daemon takes an exclusive lock on its runtime directory and pins the
+unique system bus name of the ModemManager process. It checks the plugin,
+driver, LTE registration, call list, bearers and card before requesting
+one IMS bearer. Home and roaming registrations are accepted, including
+their CSFB-not-preferred variants. The daemon pins the serving operator
+code and roaming state for the session and requests `allow-roaming` only
+on a visited network. The plugin owns the AT port. The daemon checks
+its handoff against the connected bearer and installs only proxy host
+routes on the dedicated interface. For a link-local handoff it solicits
+the advertised IPv6 prefix first. A worker rechecks the owner, registration,
+handoff and interface while the engine runs.
+
+Media uses a connected UDP socket on port 50004 bound to that interface.
+A policy rule at priority 10740 selects table 1074 for the negotiated
+address and port pair. Both must be free. imsd passes the descriptor
+directly to imsd-media. Reaping the child releases its policy. Shutdown
+joins the engine and monitor, removes media policy and the registration's
+IPsec entries, restores the link and releases the bearer. This backend
+does not persist credentials for warm resume. It sends IPsec state
+definitions over stdin to keep keys out of process arguments.
+
 ### 7.7 Runtime files
 
 | Path | Written by | Content |
 |---|---|---|
 | `/etc/imsd.env` | the admin | configuration (§10), none required since 1.0.0 where discovery finds a P-CSCF (§7.3): `PCSCF=` overrides what discovery found, and names the P-CSCF where discovery is skipped or finds none; the file's existence changes nothing. Before 1.0.0 the apk's drop-in `ConditionPathExists=/etc/imsd.env` made it the switch for the whole unit (§9.2) |
+| `/run/imsd/` | systemd | Private runtime directory (0700), locked for the lifetime of an MT6293 session. |
+| `/run/imsd/at-bearer` | imsd | Exact bearer object path for AT activation during Connect. |
+| `/run/imsd/activate` | imsd | Optional Gen93 activation socket. Only the pinned ModemManager process may request this bearer. |
+| `/run/imsd/registration`, `/run/imsd/holds` | imsd | Fixed registration milestones and SIP response codes, and the MT6293 recovery schedule. |
+| `/run/mt6293-ims/card` | MediaTek SoC plugin | Root-only sequenced packet socket for USIM selection and authentication. |
+| `/run/mt6293-ims/imsd.env` | MediaTek SoC plugin | Private handoff containing the interface, IPv6 address and discovered P-CSCF list. Parsed as data and checked against ModemManager. |
 | `/run/imsd.env` | `ims-pdn-up.sh` | `DEV=`, `LOCAL=` of the connected PDN, `PCSCF_DISCOVERED=` the IPv6 addresses of the PCO's P-CSCF list in the modem's order, at most eight (IPv4 entries and names are dropped; empty when the PCO gave no IPv6 P-CSCF, when discovery did not run or failed, or when `PCSCF=` is set), `PCSCF_DISCOVERY=found|none|failed|skipped` (how the list came to be: the PCO's answer, the reader's failure, or discovery not run); or `IMSD_IDLE=no-sim` / `no-ims-pdn` alone when the bring-up found nothing to do (§7.3; the daemon decides the dead end after the PDN is up itself) |
 | `/run/imsd.holds` (`HOLDS_FILE`) | imsd, `imsd-handover.sh` | the network's holds, the schedule's place and the reducer's refusal count (§7.4) |
 | `/run/imsd.handover` | `imsd.post-upgrade` | the InvocationID of the daemon an upgrade replaces, written when no holds file exists (§7.5); consumed by `imsd-handover.sh` |
@@ -2343,6 +2414,13 @@ account `user`, its old default.
 | `$XDG_STATE_HOME/imsd/` (else `~/.local/state/imsd/`), `$XDG_RUNTIME_DIR/imsd.holds` (else `/tmp/imsd.holds`) | imsd | the same files for a non-root (`--session`) run |
 
 ### 7.8 Journal vocabulary
+
+MT6293 suppresses the detailed logs below. Look for `MT6293 IMS bearer ready`,
+`IMS registration active` or `inactive`, and `MT6293 IMS bearer released`.
+Failures report `MT6293 IMS session failed`, `IMS bearer or link lost`,
+`IMS engine stopped with an error`, `cannot establish IMS media route`,
+`IMS media or IPsec cleanup incomplete` or `IMS bearer cleanup incomplete`.
+The private registration file in §7.7 records the SIP milestones.
 
 Lines the operator (and the scripts) look for, all prefixed `imsd: `:
 

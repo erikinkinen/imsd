@@ -36,6 +36,7 @@ at DTMF_PT, never at the audio's payload type — are played as the tones
 they stand for, in step with the audio clock.
 
 Usage: imsd-media <local-ip> <rtp-port> <remote-ip> <remote-port> <pt> <secs> <out-base>
+       imsd-media --connected-udp <connected-udp-fd> <pt>
        imsd-media --selftest   (payload pack/depay roundtrip, both formats,
                                 both AMR codecs; G.711 table roundtrip; the
                                 telephone-event payload, codes and Q.23
@@ -50,6 +51,10 @@ raw s16 PCM at the codec rate through the encoder instead of pw-record,
 paced in real time; PCM_DUMP=1 writes the decoded downlink to <out-base>.pcm
 — both are test seams for driving the leg against a synthetic RTP peer
 with no PipeWire and no network.)
+
+With --connected-udp (formerly --mt6293) the daemon passes a socket bound to the IMS network.
+Only the negotiated peer can receive or supply media. No file input,
+capture, or .stats sidecar is used on this path.
 */
 
 #include <arpa/inet.h>
@@ -59,7 +64,9 @@ with no PipeWire and no network.)
 #include <poll.h>
 #include <pwd.h>
 #include <signal.h>
+#include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -411,15 +418,44 @@ DepayOctet(Codec c, std::span<const std::uint8_t> pl) {
     return out;
 }
 
-std::size_t RtpPayloadOffset(std::span<const std::uint8_t> pkt) {
-    int cc = pkt[0] & 0x0F;
-    int ext = (pkt[0] >> 4) & 1;
-    std::size_t off = 12 + cc * 4;
-    if (ext && off + 4 <= pkt.size()) {
-        std::uint16_t extlen = (pkt[off + 2] << 8) | pkt[off + 3];
-        off += 4 + extlen * 4;
+// RFC 3550 §5.1. Reject truncated CSRC and extension lists before
+// constructing the range for the decoder.
+std::span<const std::uint8_t> RtpPayload(std::span<const std::uint8_t> pkt) {
+    if (pkt.size() <= 12 || (pkt[0] >> 6) != 2) return {};
+    std::size_t off = 12 + (pkt[0] & 0x0F) * 4;
+    if (pkt[0] & 0x10) {
+        if (off + 4 > pkt.size()) return {};
+        std::uint16_t words = (pkt[off + 2] << 8) | pkt[off + 3];
+        off += 4 + words * 4;
     }
-    return off;
+    if (off >= pkt.size()) return {};
+    if (pkt[0] & 0x20) {
+        unsigned padding = pkt.back();
+        if (!padding || padding >= pkt.size() - off) return {};
+        pkt = pkt.first(pkt.size() - padding);
+    }
+    return pkt.subspan(off);
+}
+
+int Decimal(std::string_view text) {
+    int value;
+    const auto end = text.data() + text.size();
+    auto result = std::from_chars(text.data(), end, value);
+    return result.ec == std::errc{} && result.ptr == end ? value : -1;
+}
+
+bool ConnectedRtp(int fd) {
+    // Restore CLOEXEC before starting any helper or thread.
+    if (fd < 3 || fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) return false;
+    int protocol = 0;
+    socklen_t len = sizeof(protocol);
+    if (getsockopt(fd, SOL_SOCKET, SO_PROTOCOL, &protocol, &len) || protocol != IPPROTO_UDP)
+        return false;
+    sockaddr_in6 peer{};
+    len = sizeof(peer);
+    return getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &len) == 0 &&
+           len == sizeof(peer) && peer.sin6_family == AF_INET6 &&
+           !IN6_IS_ADDR_V4MAPPED(&peer.sin6_addr) && ntohs(peer.sin6_port) >= 1024;
 }
 
 // The desktop session whose PipeWire instance carries call audio, resolved
@@ -559,7 +595,8 @@ std::uint32_t RtpSendPacket(int sock, TxState& st, int pt, bool marker, std::opt
     std::vector<std::uint8_t> pkt(hdr, hdr + 12);
     pkt.insert(pkt.end(), payload.begin(), payload.end());
     auto sendTo = [&](sockaddr_storage& a, socklen_t l) {
-        if (l && sendto(sock, pkt.data(), pkt.size(), 0, reinterpret_cast<sockaddr*>(&a), l) >= 0) {
+        // An inherited connected socket always uses the kernel's peer.
+        if (sendto(sock, pkt.data(), pkt.size(), 0, l ? reinterpret_cast<sockaddr*>(&a) : nullptr, l) >= 0) {
             std::scoped_lock g(st.lock);
             st.tx++;
         }
@@ -730,6 +767,19 @@ struct PktItem { std::uint32_t ts; std::vector<std::uint8_t> payload; bool event
 // the RFC 4733 telephone-event payload bytes, every keypad character's
 // event code, every event's Q.23 frequency pair and no tone past D.
 int SelfTest() {
+    // One CSRC, one 32-bit extension word, one payload byte and two bytes of padding.
+    std::array<std::uint8_t, 27> pkt{};
+    pkt[0] = 0xb1; pkt[19] = 1; pkt[24] = 0x42; pkt[26] = 2;
+    auto pl = RtpPayload(pkt);
+    if (pl.size() != 1 || pl.front() != 0x42) return 1;
+    for (std::size_t size = 0; size <= 24; ++size)
+        if (!RtpPayload(std::span(pkt).first(size)).empty()) return 1;
+    pkt[26] = 3;
+    if (!RtpPayload(pkt).empty()) return 1;
+    pkt[26] = 0;
+    if (!RtpPayload(pkt).empty()) return 1;
+    pkt[0] = 0x40;
+    if (!RtpPayload(pkt).empty()) return 1;
     for (Codec c : {Codec::AmrWb, Codec::AmrNb}) {
         for (int ft = 0; ft < 16; ft++) {
             int bits = AmrBits(c, ft);
@@ -820,17 +870,47 @@ int SelfTest() {
 
 int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--selftest") return SelfTest();
-    if (argc < 8) {
-        std::println(std::cerr, "usage: imsd-media local rtp_port remote_ip remote_port pt secs out");
-        return 2;
+    const bool connected = argc >= 2 && (std::string_view(argv[1]) == "--connected-udp" ||
+                                          std::string_view(argv[1]) == "--mt6293");
+    int sock = -1, pt = 0, rPort = 0;
+    double secs = 86400;
+    std::string rIp, out;
+    TxState st;
+    if (connected) {
+        if (argc != 4) return 2;
+        sock = Decimal(argv[2]);
+        pt = Decimal(argv[3]);
+        if (pt < 0 || pt > 127) return 2;
+        if (!ConnectedRtp(sock)) return 1;
+    } else {
+        if (argc < 8) {
+            std::println(std::cerr, "usage: imsd-media local rtp_port remote_ip remote_port pt secs out");
+            return 2;
+        }
+        std::string local = argv[1];
+        int rtpPort = std::atoi(argv[2]);
+        rIp = argv[3];
+        rPort = std::atoi(argv[4]);
+        pt = std::atoi(argv[5]);
+        secs = std::atof(argv[6]);
+        out = argv[7];
+        sock = socket(Is6(local) ? AF_INET6 : AF_INET, SOCK_DGRAM, 0);
+        if (sock < 0) {
+            std::println(std::cerr, "imsd-media: socket failed");
+            return 1;
+        }
+        int one = 1;
+        setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+        sockaddr_storage bindA;
+        socklen_t bindL = MakeAddr(local, rtpPort, bindA);
+        if (bind(sock, reinterpret_cast<sockaddr*>(&bindA), bindL) != 0) {
+            std::println(std::cerr, "imsd-media: bind [{}]:{} failed", local, rtpPort);
+            return 1;
+        }
+        st.dstLen = MakeAddr(rIp, rPort, st.dst);
+        st.latched = st.dst;
+        st.latchedLen = st.dstLen;
     }
-    std::string local = argv[1];
-    int rtpPort = std::atoi(argv[2]);
-    std::string rIp = argv[3];
-    int rPort = std::atoi(argv[4]);
-    int pt = std::atoi(argv[5]);
-    double secs = std::atof(argv[6]);
-    std::string out = argv[7];
 
     Codec codec = ParseCodec(EnvOr("CODEC", "AMR-WB"));
     bool amr = IsAmr(codec);
@@ -844,9 +924,9 @@ int main(int argc, char** argv) {
     int dtx = EnvBool("DTX", false) ? 1 : 0;
     bool octetAlign = EnvBool("OCTET_ALIGN", true);
     double mediaTimeout = std::atof(EnvOr("MEDIA_TIMEOUT", "6.0").c_str());
-    bool rtpDump = EnvBool("RTP_DUMP", false);
-    std::string micSrc = EnvOr("MIC_SRC", "");
-    bool pcmDump = EnvBool("PCM_DUMP", false);
+    bool rtpDump = !connected && EnvBool("RTP_DUMP", false);
+    std::string micSrc = connected ? "" : EnvOr("MIC_SRC", "");
+    bool pcmDump = !connected && EnvBool("PCM_DUMP", false);
     const int dtmfPt = std::atoi(EnvOr("DTMF_PT", "0").c_str());
     const int dtmfRxPt = std::atoi(EnvOr("DTMF_RX_PT", EnvOr("DTMF_PT", "0").c_str()).c_str());
     constexpr int ExitMediaTimeout = 3;
@@ -854,28 +934,10 @@ int main(int argc, char** argv) {
     constexpr int MaxFill = 25;
     constexpr std::size_t PlayqMax = 256;
 
-    int sock = socket(Is6(local) ? AF_INET6 : AF_INET, SOCK_DGRAM, 0);
-    if (sock < 0) {
-        std::println(std::cerr, "imsd-media: socket failed");
-        return 1;
-    }
-    int one = 1;
-    setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-    sockaddr_storage bindA;
-    socklen_t bindL = MakeAddr(local, rtpPort, bindA);
-    if (bind(sock, reinterpret_cast<sockaddr*>(&bindA), bindL) != 0) {
-        std::println(std::cerr, "imsd-media: bind [{}]:{} failed", local, rtpPort);
-        return 1;
-    }
     timeval tv{0, 20000};  // 20 ms recv timeout
-    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-
-    TxState st;
+    if (setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv) != 0) return 1;
     st.pt = pt;
     st.tsStep = static_cast<std::uint32_t>(frameSamples);
-    st.dstLen = MakeAddr(rIp, rPort, st.dst);
-    st.latched = st.dst;
-    st.latchedLen = st.dstLen;
 
     signal(SIGTERM, OnSig);
     signal(SIGINT, OnSig);
@@ -1158,11 +1220,11 @@ int main(int argc, char** argv) {
                     continue;
                 }
                 if (!line.starts_with("dtmf ")) {
-                    std::println(std::cerr, "imsd-media: control line ignored: {}", line);
+                    if (!connected) std::println(std::cerr, "imsd-media: control line ignored: {}", line);
                 } else if (dtmfPt > 0) {
                     dtmf.Queue(std::string_view(line).substr(5));
                 } else {
-                    std::println(std::cerr, "imsd-media: {} dropped: no telephone-event payload type (DTMF_PT)", line);
+                    if (!connected) std::println(std::cerr, "imsd-media: {} dropped: no telephone-event payload type (DTMF_PT)", line);
                 }
             }
         }
@@ -1198,9 +1260,17 @@ int main(int argc, char** argv) {
         socklen_t srcLen = sizeof src;
         ssize_t n = recvfrom(sock, buf, sizeof buf, 0, reinterpret_cast<sockaddr*>(&src), &srcLen);
         if (n <= 0) continue;
+        // the far end's events arrive at the payload type our own SDP gave
+        // telephone-event (DTMF_RX_PT), or at the one we send with when the
+        // answerer numbers for itself — never at the audio's: a frame is
+        // audio first
+        const int rxPt = n >= 12 ? buf[1] & 0x7F : -1;
+        const bool isEvent = n >= 12 && rxPt != pt && ((dtmfRxPt > 0 && rxPt == dtmfRxPt) || (dtmfPt > 0 && rxPt == dtmfPt));
+        auto payload = RtpPayload(std::span(buf, static_cast<std::size_t>(n)));
+        if (connected && (payload.empty() || (rxPt != pt && !isEvent))) continue;
         lastRx = Now();
         gotMedia = true;
-        if (firstSrc.empty()) {
+        if (!connected && firstSrc.empty()) {
             char host[INET6_ADDRSTRLEN] = {};
             int port = 0;
             if (src.ss_family == AF_INET6) {
@@ -1228,15 +1298,8 @@ int main(int argc, char** argv) {
             std::fwrite(lb, 1, 4, dump);
             std::fwrite(buf, 1, static_cast<std::size_t>(n), dump);
         }
-        // the far end's events arrive at the payload type our own SDP gave
-        // telephone-event (DTMF_RX_PT), or at the one we send with when the
-        // answerer numbers for itself — never at the audio's: a frame is
-        // audio first
-        const int rxPt = n >= 12 ? buf[1] & 0x7F : -1;
-        const bool isEvent = n >= 12 && rxPt != pt && ((dtmfRxPt > 0 && rxPt == dtmfRxPt) || (dtmfPt > 0 && rxPt == dtmfPt));
         if (isEvent) rxDtmf++;
-        if (playThread.joinable() && n >= 12 && (rxPt == pt || isEvent)) {
-            std::size_t off = RtpPayloadOffset(std::span(buf, static_cast<std::size_t>(n)));
+        if (playThread.joinable() && !payload.empty() && (rxPt == pt || isEvent)) {
             std::uint32_t pktTs = (static_cast<std::uint32_t>(buf[4]) << 24) |
                                   (buf[5] << 16) | (buf[6] << 8) | buf[7];
             std::scoped_lock g(qlock);
@@ -1244,7 +1307,7 @@ int main(int argc, char** argv) {
                 playq.pop_front();
                 qdrop++;
             }
-            playq.push_back({pktTs, std::vector<std::uint8_t>(buf + off, buf + n), isEvent});
+            playq.push_back({pktTs, std::vector<std::uint8_t>(payload.begin(), payload.end()), isEvent});
             qcv.notify_one();
         }
     }
@@ -1268,6 +1331,11 @@ int main(int argc, char** argv) {
     }
     close(sock);
 
+    if (connected) {
+        std::println("imsd-media: tx={} mic={} rx={} played={} dropped={}",
+                     st.tx, st.txMic, rx, rxPlayed, qdrop);
+        return mediaEnded ? ExitMediaTimeout : 0;
+    }
     // .stats sidecar (tiny; always written)
     if (std::FILE* sf = std::fopen((std::format("{}.stats", out)).c_str(), "w")) {
         std::print(sf,

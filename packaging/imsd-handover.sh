@@ -32,6 +32,7 @@
 # ended between the two — the old daemon making another attempt — is
 # read as it ended.
 set -u
+[ "${IMSD_BACKEND:-qmi}" = qmi ] || exit 0
 marker=/run/imsd.handover
 [ -r "$marker" ] || exit 0
 inv=$(cat "$marker"); rm -f "$marker"

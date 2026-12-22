@@ -1,0 +1,83 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+#include <gio/gio.h>
+#include <glib-unix.h>
+#include <fcntl.h>
+#include <arpa/inet.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+import std;
+import Imsd;
+
+#include "mtk/backend.hpp"
+#include "mtk/card.hpp"
+#include "mm/subscriber.hpp"
+
+namespace imsd::mtk_soc {
+
+Session::Session(std::function<bool()> stopping)
+    : stopping_(std::move(stopping)), bearer_(stopping_, [] { return Card{}.Probe(); }) {}
+
+void Session::Start(bool gen93, bool transportOnly) {
+    struct stat st{};
+    if (runtime_.fd < 0 || fstat(runtime_.fd, &st) || st.st_uid != 0 ||
+        (st.st_mode & 07777) != 0700 || flock(runtime_.fd, LOCK_EX | LOCK_NB))
+        throw std::runtime_error("private IMS runtime directory unavailable");
+    bearer_.Connect(gen93, transportOnly);
+    if (transportOnly) return;
+    if (stopping_() || !bearer_.Healthy()) throw std::runtime_error("IMS bearer unavailable");
+    local = network.Configure(bearer_.local, bearer_.servers, stopping_);
+    if (!Healthy()) throw std::runtime_error("IMS link unavailable");
+}
+
+bool Session::Healthy() const {
+    return !stopping_() && network.Usable() && bearer_.Healthy() && network.Usable();
+}
+
+bool Session::Close() noexcept {
+    bool clean = network.Close();
+    return bearer_.Close() && clean;
+}
+
+Subscription Session::Subscriber() const {
+    if (!Card{}.Probe()) throw std::runtime_error("USIM unavailable");
+    return mm::PrimarySubscription();
+}
+
+ProcResult Session::ReadModem(const char* option) const {
+    return RunCapture({"mmcli", "-m", "any", option});
+}
+
+std::optional<aka::AkaResult> Session::Authenticate(int, const std::string&, std::span<const std::uint8_t> challenge,
+    std::span<const std::uint8_t> token, std::string&) const {
+    return Card{}.Authenticate(challenge, token);
+}
+
+// The parent keeps the connected socket and authorization alive through
+// fork. Only the media child clears close-on-exec for these descriptors.
+namespace {
+struct ConnectedMedia final : MediaLaunch {
+    link::Fd rtp{-1};
+};
+} // namespace
+
+std::unique_ptr<MediaLaunch> Session::PrepareMedia(const engine::MediaLeg& leg,
+    const std::string& binary, const std::string& local, int, const std::string&,
+    const std::atomic<bool>&) {
+    auto launch = std::make_unique<ConnectedMedia>();
+    if (leg.payloadType > 127) return {};
+    std::string peer;
+    try {
+        peer = leg.remoteIp;
+        launch->socket = launch->rtp.fd = mediaRoute_.Open(network, local, peer, leg.remotePort);
+    } catch (const std::exception&) {
+        std::println(std::cerr, "imsd: cannot establish IMS media route");
+        return {};
+    }
+    launch->argv = {binary, "--connected-udp", std::to_string(launch->socket), std::to_string(leg.payloadType)};
+    return launch;
+}
+
+} // namespace imsd::mtk_soc

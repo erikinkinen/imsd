@@ -22,10 +22,38 @@ Calls verified by community members to be fully working:
 
 ## What it needs
 
-imsd talks to the modem through ModemManager plus `qmicli` over QRTR, installs
+By default imsd talks to the modem through ModemManager plus `qmicli` over QRTR, installs
 its security associations with `ip xfrm` and plays audio through PipeWire, so
 in practice: a Qualcomm modem on a mainline kernel with working
 WWAN/ModemManager integration, kernel ESP, PipeWire, systemd and polkit.
+
+### MediaTek SoC
+
+The `mtk-soc` backend supports the MT6293 (Gen93) through the
+`mt6763-md1` kernel driver and ModemManager's `mtk-soc` plugin.
+It also accepts the earlier `mtk` plugin with that same driver.
+The modem's manufacturer and model strings play no role in this check.
+Both versions require `ccmni-ims0`, the USIM socket and the private bearer
+handoff described in AGENTS.md §7.7. Stock ModemManager alone lacks these
+extensions. The daemon owns the bearer, IPv6 configuration, P-CSCF routes
+and per-call RTP routing. Dialers use the same `net.catcrafts.IMS1` API.
+This backend is experimental. End-to-end VoLTE calls still need verification.
+
+Set `IMSD_BACKEND=mtk-soc` in `/etc/imsd.env` before
+starting `imsd.service`. Use a service override with `TimeoutStopSec=360`
+for a pending Connect followed by Disconnect and DeleteBearer. Use
+`Restart=no` for a single attempt. Starting the service requests a live
+IMS connection. It requires a single idle modem registered on LTE, a
+supported USIM and no other bearer or call. imsd reads the serving
+network from ModemManager and requests roaming permission for the IMS
+bearer only when the modem is already roaming. A change of operator or
+roaming status ends the session. ModemManager continues to handle SMS.
+
+The backend takes its local address and IPv6 proxies from the connected
+bearer. It ignores `DEV`, `LOCAL`, `PCSCF`, `PCSCF_DISCOVERED`, `RESUME`
+and `RTP_PORT`. It disables SIP and media dumps. The link closes on loss
+of the original modem service, bearer, address or preferred prefix lifetime.
+It does not renew the prefix.
 
 ## Install and configure
 
@@ -83,6 +111,7 @@ Configuration is environment variables in `/etc/imsd.env`, none are required.
 
 | Variable | Default | Meaning |
 |---|---|---|
+| `IMSD_BACKEND` | `qmi` | Select `qmi` or `mtk-soc`. The legacy name `mt6293` remains valid. |
 | `PCSCF` | *(the first of `PCSCF_DISCOVERED`)* | P-CSCF address (IPv6), exactly one — not a comma-separated list — in RFC 5952 §4 form (lowercase, leading zeros dropped, the longest zero run compressed, no brackets — what `ip` prints for a plain IPv6 address; an IPv4-mapped address only as hex, `::ffff:a00:1` — the dotted spelling RFC 5952 §5 and `ip` use for it is refused); upper case, leading zeros, an uncompressed run or brackets are refused at start with the spelling to use (in the packaged unit the bring-up script refuses brackets first, with the rule), a dotted-quad tail with the rule; before 1.0.0 an upper-case, zero-padded or uncompressed `PCSCF=` matched no SA in `ip xfrm`'s text and registered fresh at every restart — an upgraded phone with such a setting stops at start with the spelling to use. Set, it wins over `PCSCF_DISCOVERED`. It is where a fresh registration goes; a registration resumed from the kernel's SAs stays on the P-CSCF it was made to until its next fresh registration. With neither this nor `PCSCF_DISCOVERED` there is no fresh registration: a phone with nothing to resume idles (`idle: no P-CSCF …`), unless a resume failed with its pair still resumable, or the reader did not answer (`PCSCF_DISCOVERY=failed`): those exit non-zero for systemd's restart |
 | `PCSCF_DISCOVERED` | *(from the PDN's PCO)* | the IPv6 P-CSCF list the network put in the ims PDN's PCO, comma-separated in the order the modem reports it; the first entry `CanonicalIp6` accepts is used when `PCSCF` is unset. The packaged service gets it via `/run/imsd.env` from `ims-pdn-up.sh`, which reads it from the modem with `imsd-pcscf` (at most eight; it routes the first; imsd routes the P-CSCF it uses — the fresh target, the resumed SA peer — itself as well); entries `CanonicalIp6` does not read — an IPv4 address, a name, an IPv6 literal with a zone or a dotted-quad tail (an IPv4-mapped entry in hex only) — are ignored (logged by the engine when the daemon goes on to register); `PCSCF_DISCOVERY=found|none|failed|skipped` beside it says how the list came to be — `failed` (the reader did not answer) makes a daemon with nothing to resume exit 1 for the restart instead of idling. In `/etc/imsd.env` it is a bench seam |
 | `IMSD_PCSCF` | `/usr/libexec/imsd-pcscf` | the P-CSCF reader `ims-pdn-up.sh` runs — a bench seam (the mock bench's fake reader; a stub through a unit drop-in on the dev phone), from the environment |

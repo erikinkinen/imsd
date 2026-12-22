@@ -67,6 +67,12 @@ IMSD_ENV=${IMSD_ENV:-/etc/imsd.env}
 envval() {  # $1 = key — for manual runs; under systemd the vars are inherited
     sed -n "s/^$1=//p" "$IMSD_ENV" 2>/dev/null | tail -n1 | tr -d '"'
 }
+# The MediaTek SoC bearer must live exactly as long as its owner in imsd.
+case "${IMSD_BACKEND-$(envval IMSD_BACKEND)}" in
+    mtk-soc|mt6293) exit 0 ;;
+    ""|qmi) ;;
+    *) log "unknown IMSD_BACKEND"; exit 1 ;;
+esac
 IP_TYPE=${IMS_IP_TYPE:-$(envval IMS_IP_TYPE)}
 IP_TYPE=${IP_TYPE:-ipv6}
 IMS_APN=${IMS_APN:-$(envval IMS_APN)}

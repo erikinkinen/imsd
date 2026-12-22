@@ -1,0 +1,421 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Exercise the real ModemManager calls on a private pair of GDBus connections.
+// No bus daemon, system bus, modem, route, or debugfs is required.
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <gio/gio.h>
+#include <poll.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+import std;
+
+#include "mtk/bearer.hpp"
+#include "mtk/link.hpp"
+
+namespace {
+using namespace imsd::mtk_soc;
+
+void Check(bool ok, const char* message) {
+    if (!ok) throw std::logic_error(message);
+}
+template<typename F>
+void Refused(F action) {
+    try { action(); }
+    catch (const std::runtime_error&) { return; }
+    catch (const std::out_of_range&) { return; }
+    throw std::logic_error("accepted an invalid bearer operation");
+}
+
+struct Temp {
+    char dir[64] = "/tmp/imsd-bearer-XXXXXX";
+    Temp() { Check(mkdtemp(dir) != nullptr, "mkdtemp"); }
+    ~Temp() { std::filesystem::remove_all(dir); }
+    std::string Path(const std::string& name) const { return std::string(dir) + "/" + name; }
+    void Put(const std::string& name, const std::string& data) const {
+        auto path = Path(name);
+        std::ofstream(path) << data;
+        Check(chmod(path.c_str(), 0600) == 0, "private file");
+    }
+};
+
+const std::string Info = "DEV=ccmni-ims0\nLOCAL=fe80::4\nPCSCF_DISCOVERED=2001:db8::2,2001:db8::3\nPCSCF_DISCOVERY=found\n";
+
+std::string Set(std::string s, std::string_view from, std::string_view to) {
+    return s.replace(s.find(from), from.size(), to);
+}
+
+GVariant* BearerProperties(bool connected, const char* local = "fe80::4", unsigned method = 3,
+                           unsigned prefix = 64, bool roaming = false) {
+    return g_variant_new_parsed(
+        "{'Connected': <%b>, 'Interface': <'ccmni-ims0'>,"
+        " 'Properties': <{'apn-type': <uint32 4>, 'apn': <'ims'>, 'ip-type': <uint32 4>, 'allow-roaming': <%b>}>,"
+        " 'Ip6Config': <{'method': <%u>, 'prefix': <%u>, 'address': <%s>}>}",
+        connected, roaming, method, prefix, local);
+}
+
+void HandoffTests() {
+    auto parse = [](const std::string& s, GVariant* props) {
+        return ParseHandoff(s, mm::Value(g_variant_ref_sink(props), g_variant_unref), false);
+    };
+    Check(parse(Info, BearerProperties(true)).servers.size() == 2, "two discovery addresses");
+    for (auto [from, to] : std::vector<std::pair<std::string, std::string>>{
+             {"::2", "::3"}, {"::3", "::2"}, {"::3", "::3,"}, {"::3", "::3,2001:db8::4"},
+             {"2001:db8::3", "fe80::4"}, {"LOCAL", "FAKE"}, {"::4", "::6"},
+             {"ccmni-ims0", "ccmni0"}, {"found", "none"}, {"::2", "::2%eth0"},
+             {"::3", "::3\nX=value"}, {"::3", "::3\nPCSCF_DISCOVERY=found"}})
+        Refused([&] { parse(Set(Info, from, to), BearerProperties(true)); });
+    Refused([&] { parse(Info, BearerProperties(false)); });
+    Refused([&] { parse(Info, BearerProperties(true, "fe80::4", 3, 64, true)); });
+    Refused([&] { parse(Info, BearerProperties(true, "fe80::4", 2)); });
+    Refused([&] { parse(Info, BearerProperties(true, "fe80::4", 3, 128)); });
+    for (auto address : {"fe80::", "fe80:1234::4", "::4", "fe80::4%1", "2001:db8::4"})
+        Refused([&] { parse(Set(Info, "fe80::4", address), BearerProperties(true, address)); });
+    auto global = Set(Info, "fe80::4", "2001:db8::4");
+    Check(parse(global, BearerProperties(true, "2001:db8::4", 2, 128)).local == "2001:db8::4", "static PDN");
+    Refused([&] { parse(global, BearerProperties(true, "2001:db8::4", 2, 64)); });
+    Refused([&] { parse(Set(global, "::4", "::2"), BearerProperties(true, "2001:db8::2", 2, 128)); });
+    Refused([&] { parse(Info + std::string(512, 'x'), BearerProperties(true)); });
+}
+
+constexpr char Ready[] =
+    "online=1 queued=0 sent=1 consumed=1 timed_out=0 invalid=0 usim=1 isim=0 pdn=0 partial=0 malformed=0 "
+    "version=1 protocol=compatible activation=idle confirmations=0 aborts=0 activation_result=none "
+    "indications=0 pdn_response=0 pdn_info=0 pdn_change=0 apn_lock=0\n";
+
+using Connection = std::unique_ptr<GDBusConnection, decltype(&g_object_unref)>;
+Connection EndPoint(int fd) {
+    auto sock = g_socket_new_from_fd(fd, nullptr);
+    auto stream = g_socket_connection_factory_create_connection(sock);
+    Connection result(g_dbus_connection_new_sync(G_IO_STREAM(stream), nullptr, G_DBUS_CONNECTION_FLAGS_NONE,
+                                                 nullptr, nullptr, nullptr), g_object_unref);
+    g_object_unref(stream);
+    g_object_unref(sock);
+    Check(result != nullptr, "private GDBus connection");
+    return result;
+}
+
+constexpr char Path[] = "/org/freedesktop/ModemManager1/Bearer/7";
+constexpr char Modem[] = "/org/freedesktop/ModemManager1/Modem/1";
+
+struct Mock {
+    std::atomic<const char*> plugin{"mtk-soc"}, driver{"mt6763-md1"};
+    Temp files;
+    Connection client{nullptr, g_object_unref}, server{nullptr, g_object_unref};
+    guint filter{};
+    std::atomic<bool> created{}, connected{}, bad{};
+    std::atomic<unsigned> create{}, start{}, stop{}, remove{};
+    std::atomic<bool> ownerChanged{}, foreign{}, active{}, emergency{}, nonLte{};
+    std::atomic<const char*> operatorCode{"00101"};
+    std::atomic<unsigned> registration{1};
+    bool allowRoaming{};
+    std::atomic<bool> refuse{}, changeOwner{}, malformed{};
+
+    Mock() {
+        int fds[2];
+        Check(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds) == 0, "socketpair");
+        client = EndPoint(fds[0]);
+        server = EndPoint(fds[1]);
+        filter = g_dbus_connection_add_filter(server.get(), Dispatch, this, nullptr);
+    }
+    ~Mock() {
+        g_dbus_connection_remove_filter(server.get(), filter);
+        g_dbus_connection_close_sync(server.get(), nullptr, nullptr);
+        g_dbus_connection_close_sync(client.get(), nullptr, nullptr);
+    }
+    imsd::mtk_soc::Runtime Runtime() const {
+        return {files.dir, files.Path("imsd.env"), files.dir, client.get()};
+    }
+
+    static GDBusMessage* Dispatch(GDBusConnection* bus, GDBusMessage* message, gboolean incoming, gpointer user) {
+        if (!incoming || g_dbus_message_get_message_type(message) != G_DBUS_MESSAGE_TYPE_METHOD_CALL) return message;
+        auto& self = *static_cast<Mock*>(user);
+        GDBusMessage* answer = nullptr;
+        try {
+            auto result = self.Reply(message);
+            if (result) {
+                answer = g_dbus_message_new_method_reply(message);
+                g_dbus_message_set_body(answer, result);
+            }
+        } catch (const std::exception& e) { std::cerr << "mock " << e.what() << "\n"; self.bad = true; }
+        if (!answer) answer = g_dbus_message_new_method_error_literal(message, "org.example.Failed", "mock error");
+        if (!g_dbus_connection_send_message(bus, answer, G_DBUS_SEND_MESSAGE_FLAGS_NONE, nullptr, nullptr))
+            self.bad = true;
+        g_object_unref(answer);
+        g_object_unref(message);
+        return nullptr;
+    }
+
+    GVariant* Reply(GDBusMessage* msg) {
+        std::string_view method = g_dbus_message_get_member(msg);
+        std::string_view path = g_dbus_message_get_path(msg);
+        auto args = g_dbus_message_get_body(msg);
+        if (method == "GetNameOwner") return g_variant_new("(s)", ownerChanged ? ":1.8" : ":1.7");
+        if (method == "GetConnectionUnixUser") return g_variant_new("(u)", geteuid() + unsigned(foreign));
+        Check(std::string_view(g_dbus_message_get_destination(msg)) == ":1.7", "operation escaped pinned owner");
+        if (method == "GetManagedObjects")
+            return g_variant_new_parsed("({%o: {%s: @a{sv} {}}},)", Modem, mm::Modem);
+        if (method == "GetAll") {
+            const char* iface;
+            g_variant_get(args, "(&s)", &iface);
+            std::string_view name = iface;
+            Check(path == (name == mm::Session ? Path : Modem), "wrong properties object");
+            if (name == mm::Modem)
+                return g_variant_new_parsed("({'Drivers': <[%s]>, 'Plugin': <%s>,"
+                        "'State': <%i>, 'AccessTechnologies': <%u>},)",
+                        driver.load(), plugin.load(), connected ? 11 : 8, nonLte ? 1u : 16384u);
+            if (name == mm::Gpp)
+                return g_variant_new_parsed("({'OperatorCode': <%s>, 'RegistrationState': <%u>},)",
+                                            operatorCode.load(), registration.load());
+            if (name == mm::Voice)
+                return g_variant_new_parsed("({'Calls': <%*>, 'EmergencyOnly': <%b>},)",
+                        active ? g_variant_new_parsed("[objectpath '/call']") : g_variant_new_parsed("@ao []"),
+                        int(emergency));
+            if (name == mm::Session)
+                return g_variant_new("(@a{sv})", BearerProperties(connected, "fe80::4", 3, 64, allowRoaming));
+        }
+        if (method == "ListBearers")
+            return created ? g_variant_new_parsed("([%o],)", Path) : g_variant_new_parsed("(@ao [],)");
+        if (method == "CreateBearer") {
+            mm::Value props(g_variant_get_child_value(args, 0), g_variant_unref);
+            allowRoaming = mm::Flag(props, "allow-roaming");
+            Check(!created && path == Modem && mm::Text(props, "apn") == "ims" &&
+                  allowRoaming == (registration == 5 || registration == 10) &&
+                  mm::Number(props, "apn-type") == 4 && mm::Number(props, "ip-type") == 4, "profile");
+            created = true;
+            ++create;
+            return g_variant_new("(o)", Path);
+        }
+        if (method == "Connect") {
+            Check(created && path == Path && ReadHandoff(files.Path("at-bearer")) == Path, "wrong marker");
+            ++start;
+            if (refuse) return nullptr;
+            files.Put("imsd.env", malformed ? "broken" : Info);
+            connected = true;
+            ownerChanged = changeOwner.load();
+            return g_variant_new("()");
+        }
+        if (start) Check(!std::filesystem::exists(files.Path("at-bearer")), "marker leaked");
+        if (method == "Disconnect") {
+            Check(connected && path == Path, "disconnect");
+            std::filesystem::remove(files.Path("imsd.env"));
+            connected = false;
+            ++stop;
+            return g_variant_new("()");
+        }
+        if (method == "DeleteBearer") {
+            const char* obj;
+            g_variant_get(args, "(&o)", &obj);
+            Check(created && !connected && path == Modem && std::string_view(obj) == Path, "delete");
+            created = false;
+            ++remove;
+            return g_variant_new("()");
+        }
+        throw std::logic_error("unexpected method");
+    }
+};
+
+void Transport() {
+    Temp files;
+    auto sent = [&](const char* command) { return std::filesystem::file_size(files.Path(command)) != 0; };
+    for (auto command : {"ims_get_version", "ims_usim_ready", "ims_activate"})
+        files.Put(command, "");
+    auto first = Set(Set(Ready, "sent=1", "sent=0"), "consumed=1", "consumed=0");
+    files.Put("ims", Set(first, "version=1 protocol=compatible", "version=0 protocol=idle"));
+    int cards = 0;
+    gen93::Prepare(files.dir, [&] {
+        if (sent("ims_get_version")) files.Put("ims", sent("ims_usim_ready") ? Ready : first);
+        return false;
+    }, [&] {
+        Check(sent("ims_get_version") && !sent("ims_usim_ready"), "USIM notification before probe");
+        ++cards;
+    });
+    Check(cards == 1 && sent("ims_usim_ready"), "transport preparation");
+    for (auto command : {"ims_get_version", "ims_usim_ready"}) files.Put(command, "");
+    auto running = [] { return false; };
+    gen93::Prepare(files.dir, running, [&] { ++cards; });
+    Check(cards == 2 && !sent("ims_get_version") && !sent("ims_usim_ready"), "duplicate transport commands");
+    for (auto [key, val] : std::vector<std::pair<std::string, std::string>>{
+             {"consumed=1", "consumed=0"}, {"usim=1", "usim=0"}, {"isim=0", "isim=1"},
+             {"partial=0", "partial=1"}, {"pdn=0", "pdn=1"}, {"online=1", "online=0"},
+             {"timed_out=0", "timed_out=1"}, {"malformed=0", "malformed=1"},
+             {"version=1", "version=0"}, {"protocol=compatible", "protocol=incompatible"},
+             {"queued=0", "queued=1"}, {"invalid=0", "invalid=0 invalid=0"}}) {
+        files.Put("ims", Set(Ready, key, val));
+        Refused([&] { gen93::Prepare(files.dir, running, [] {}); });
+    }
+    for (auto key : {"confirmations", "aborts", "indications", "pdn_response", "pdn_info", "pdn_change", "apn_lock"}) {
+        files.Put("ims", Set(Ready, std::string(key) + "=0", std::string(key) + "=1"));
+        Refused([&] { gen93::Activate(files.dir, -1, running); });
+        Check(!sent("ims_activate"), "stale activation");
+    }
+    auto reply = Set(Set(Ready, "activation=idle", "activation=reply"), "confirmations=0", "confirmations=1");
+    int peers[2];
+    Check(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, peers) == 0, "fake activation request");
+    imsd::mtk_soc::link::Fd server(peers[0]), client(peers[1]);
+    for (auto [code, expected] : std::map<std::string, char>{
+             {"context", 'C'}, {"deferred", 'D'}, {"reject", 'R'}, {"reject29", 'R'}, {"reject33", 'R'},
+             {"unknown", 0}, {"empty", 0}}) {
+        files.Put("ims_activate", "");
+        files.Put("ims", Ready);
+        auto activate = [&] {
+            return gen93::Activate(files.dir, server.fd, [&] {
+                if (sent("ims_activate")) files.Put("ims", Set(reply, "none", code));
+                return false;
+            });
+        };
+        if (expected) Check(activate() == expected, "activation result");
+        else Refused(activate);
+    }
+    auto path = files.Path("activate");
+    for (std::string_view kind : {"auto", "pid", "owner", "path", "truncated"}) {
+        files.Put("ims", Ready);
+        files.Put("ims_activate", "");
+        auto connect = [&] {
+            gen93::Connect(files.dir, path, Path, getpid() + int(kind == "pid"), running,
+                           [&] { return kind != "owner"; }, [&] {
+                if (kind == "auto") return;
+                imsd::mtk_soc::link::Fd fd(socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0));
+                sockaddr_un addr{};
+                addr.sun_family = AF_UNIX;
+                std::memcpy(addr.sun_path, path.c_str(), path.size() + 1);
+                Check(::connect(fd.fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0, "peer");
+                auto request = std::string(Path);
+                if (kind == "path") request += '0';
+                if (kind == "truncated") request += std::string(129, '0');
+                send(fd.fd, request.c_str(), request.size(), MSG_NOSIGNAL);
+                pollfd conn{fd.fd, POLLIN, 0};
+                Check(poll(&conn, 1, 2000) == 1, "activation callback timeout");
+                char result;
+                auto bytes = recv(fd.fd, &result, 1, 0);
+                if (kind == "owner") Check(bytes == 1 && result == 'F', "stale owner was authorized");
+                else Check(bytes <= 0, "invalid peer got reply");
+            });
+        };
+        if (kind == "auto") connect();
+        else Refused(connect);
+        Check(!sent("ims_activate") && !std::filesystem::exists(path), "activation rollback");
+    }
+}
+
+void Platforms() {
+    static_assert(Backend("mtk-soc") && Backend("mt6293") && !Backend("mtk") && !Backend("qmi"));
+    for (auto plugin : {"mtk-soc", "mtk"}) {
+        Mock mock;
+        mock.plugin = plugin;
+        Bearer pdn([] { return false; }, [] { return true; }, mock.Runtime());
+        pdn.Connect(false, false);
+        Check(pdn.Healthy(), "verified driver");
+        mock.driver = "mtk_t7xx";
+        Check(!pdn.Healthy(), "driver changed");
+        mock.driver = "mt6763-md1";
+        mock.plugin = "mtk-legacy";
+        Check(!pdn.Healthy(), "plugin changed");
+        Check(pdn.Close() && !mock.bad && !mock.created, "platform change cleanup");
+    }
+    for (auto plugin : {"mtk-soc", "mtk", "mtk-legacy", "generic"}) {
+        Mock mock;
+        mock.plugin = plugin;
+        if (std::string_view(plugin) == "mtk-soc" || std::string_view(plugin) == "mtk")
+            mock.driver = "mtk_t7xx";
+        int probes = 0;
+        Bearer pdn([] { return false; }, [&] { ++probes; return true; }, mock.Runtime());
+        Refused([&] { pdn.Connect(false, false); });
+        Check(!mock.bad && !mock.create && !probes, "unverified modem reached the USIM");
+    }
+    std::puts("PASS MediaTek SoC plugin and legacy alias restricted to the verified driver");
+}
+
+void Registration() {
+    for (const char* code : {"", "0010", "00101x", "0010 ", "0010123"}) {
+        Mock mock;
+        mock.operatorCode = code;
+        Bearer pdn([] { return false; }, [] { return true; }, mock.Runtime());
+        Refused([&] { pdn.Connect(false, false); });
+        Check(!mock.bad && !mock.create, "malformed network code");
+    }
+    for (unsigned state : {1u, 5u, 9u, 10u}) {
+        Mock mock;
+        mock.registration = state;
+        mock.operatorCode = "999001";
+        Bearer pdn([] { return false; }, [] { return true; }, mock.Runtime());
+        pdn.Connect(false, false);
+        Check(pdn.Healthy(), "three-digit MNC on registered LTE");
+        mock.operatorCode = "99901";
+        Check(!pdn.Healthy(), "serving network changed");
+        Check(pdn.Close() && !mock.bad && !mock.created, "network change cleanup");
+    }
+}
+
+void Lifecycle() {
+    for (std::string_view kind : {"success", "operator", "owner", "searching", "sms-only", "foreign", "call", "emergency",
+                                  "rat", "conflict", "transport", "probe", "handoff", "reject", "stop"}) {
+        Mock mock;
+        mock.changeOwner = kind == "owner";
+        if (kind == "searching") mock.registration = 2;
+        if (kind == "sms-only") mock.registration = 7;
+        mock.nonLte = kind == "rat";
+        mock.foreign = kind == "foreign";
+        mock.active = kind == "call";
+        mock.emergency = kind == "emergency";
+        mock.refuse = kind == "reject";
+        mock.malformed = kind == "handoff";
+        if (kind == "transport") mock.files.Put("ims", Ready);
+        if (kind == "conflict") mock.files.Put("at-bearer", "other");
+        int probes = 0;
+        bool stopping = false;
+        {
+            Bearer pdn([&] { return stopping; }, [&] {
+                ++probes;
+                if (kind == "operator") mock.operatorCode = "00102";
+                stopping = kind == "stop";
+                return kind != "probe";
+            }, mock.Runtime());
+            if (kind == "success") {
+                pdn.Connect(false, false);
+                Check(pdn.Healthy() && pdn.servers.size() == 2 && pdn.local == "fe80::4", "healthy session");
+                Check(!std::filesystem::exists(mock.files.Path("at-bearer")), "lingering marker");
+                mock.registration = 5;
+                Check(!pdn.Healthy(), "roaming policy changed");
+                mock.registration = 1;
+                mock.ownerChanged = true;
+                Check(!pdn.Healthy(), "owner");
+                mock.ownerChanged = false;
+                mock.files.Put("imsd.env", Set(Info, "::3", "::5"));
+                Check(!pdn.Healthy(), "changed handoff");
+                mock.files.Put("imsd.env", Info);
+                Check(pdn.Healthy(), "restored handoff");
+                Check(chmod(mock.files.Path("imsd.env").c_str(), 0644) == 0 && !pdn.Healthy(), "unsafe handoff");
+                Check(pdn.Close() && pdn.Close() && !pdn.Healthy(), "close");
+                pdn.VerifyIdle();
+                mock.files.Put("imsd.env", Info);
+                Refused([&] { pdn.VerifyIdle(); });
+            } else if (kind == "transport") {
+                pdn.Connect(false, true);
+            } else Refused([&] { pdn.Connect(false, false); });
+        }
+        const bool activated = kind == "success" || kind == "owner" || kind == "handoff";
+        const bool attempted = activated || kind == "reject";
+        const bool shouldCreate = attempted || kind == "conflict";
+        Check(!mock.bad && !mock.created && !mock.connected && mock.create == unsigned(shouldCreate) &&
+              mock.start == unsigned(attempted) && mock.remove == unsigned(shouldCreate) &&
+              mock.stop == unsigned(activated), "bearer rollback");
+        Check(probes == int(shouldCreate || kind == "transport" || kind == "operator" || kind == "probe" || kind == "stop"), "card checks");
+        if (kind == "conflict") Check(ReadHandoff(mock.files.Path("at-bearer")) == "other", "foreign marker removed");
+        else Check(!std::filesystem::exists(mock.files.Path("at-bearer")), "marker left on failure");
+    }
+}
+} // namespace
+
+int main() {
+    HandoffTests();
+    Transport();
+    Platforms();
+    Registration();
+    Lifecycle();
+    std::puts("PASS MT6293 handoff validation, Gen93 controls and isolated GDBus bearer lifecycle");
+}

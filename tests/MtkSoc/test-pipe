@@ -1,0 +1,22 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-only
+# Isolate the package check from the host network, even under root.
+set -eu
+prog=${1:-build/native/test-xfrm}
+testbin=$(mktemp -d "$PWD/test-bin.XXXXXXXX")
+trap 'rm -f "$testbin/ip"; rmdir "$testbin"' EXIT
+cat >"$testbin/ip" <<'SH'
+#!/bin/sh
+set -eu
+test "$#" = 2 && test "$1" = -batch && test "$2" = -
+IFS= read -r line
+case "$line" in
+    "xfrm state add src 2001:db8::1 dst 2001:db8::2 proto esp spi 70000 "*" enc cbc(aes) 0x00000000000000000000000000000000") ;;
+    "xfrm state add src 2001:db8::1 dst 2001:db8::2 proto esp spi 70001 "*" enc cipher_null 0x") ;;
+    *) exit 1 ;;
+esac
+if read -r extra; then exit 1;fi
+SH
+chmod 755 "$testbin/ip"
+PATH="$testbin" "$prog" --fake-ip
+echo "PASS synthetic IPsec setup via stdin with fixed argv and malformed input rejection"

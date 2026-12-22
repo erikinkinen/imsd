@@ -1,0 +1,49 @@
+// SPDX-License-Identifier: GPL-3.0-only
+#pragma once
+
+#include <fcntl.h>
+#include "../backend.hpp"
+#include "mtk/bearer.hpp"
+#include "mtk/link.hpp"
+
+namespace imsd::mtk_soc {
+
+// The network supplies the IPv6 prefix and proxies on this one PDN. Neither
+// an old /run/imsd.env nor a previously configured route describes it.
+class Session final : public imsd::Backend, public ManagedBearer {
+public:
+    explicit Session(std::function<bool()> stopping);
+    void Start(bool gen93, bool transportOnly);
+    bool Healthy() const override;
+    bool Close() noexcept;
+    void VerifyIdle() const { bearer_.VerifyIdle(); }
+    const std::vector<std::string>& Servers() const override { return bearer_.servers; }
+
+    std::string Interface() const override { return Device; }
+    int MediaPort() const override { return Media::Port; }
+    ManagedBearer* Managed() override { return this; }
+    const std::string& Address() const override { return local; }
+    Subscription Subscriber() const override;
+    ProcResult ReadModem(const char* option) const override;
+    std::optional<aka::Identity> ReadIsimIdentity(int, const aka::IsimApp&, const aka::Identity&,
+        std::string&) const override { return std::nullopt; }
+    std::optional<aka::AkaResult> Authenticate(int, const std::string&, std::span<const std::uint8_t> challenge,
+        std::span<const std::uint8_t> token, std::string&) const override;
+    std::optional<sms::SmsParameters> ReadSmsp() const override { return std::nullopt; }
+    std::unique_ptr<MediaLaunch> PrepareMedia(const engine::MediaLeg& leg,
+        const std::string& binary, const std::string& local, int port, const std::string& output,
+        const std::atomic<bool>& stopping) override;
+    bool CloseMedia() override { return mediaRoute_.Close(); }
+
+private:
+    // Hold the lock through link rollback and Bearer.Delete even on exceptions.
+    link::Fd runtime_{open("/run/imsd", O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | O_RDONLY)};
+    std::function<bool()> stopping_;
+    Bearer bearer_;
+    Media mediaRoute_;
+
+    Link network;
+    std::string local;
+};
+
+} // namespace imsd::mtk_soc

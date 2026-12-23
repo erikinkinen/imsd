@@ -10,9 +10,18 @@ namespace imsd::network {
 namespace link {
 
 using imsd::Fd;
-using Clock = std::chrono::steady_clock;
 using Args = std::vector<std::string>;
 using Stopping = std::function<bool()>;
+
+// IPv6 address lifetimes include time spent suspended.
+struct Clock {
+    using duration = std::chrono::nanoseconds;
+    using rep = duration::rep;
+    using period = duration::period;
+    using time_point = std::chrono::time_point<Clock>;
+    static constexpr bool is_steady = true;
+    static time_point now();
+};
 
 bool Unicast(const in6_addr& addr);
 std::string Address(const in6_addr& addr);
@@ -22,8 +31,13 @@ struct Prefix {
     std::uint32_t seconds;
 };
 
-std::optional<Prefix> PrefixFromRa(std::span<const std::uint8_t> data);
+std::optional<Prefix> PrefixFromRa(std::span<const std::uint8_t> data,
+                                   const in6_addr* active = nullptr);
 bool MatchesRa(msghdr& msg, const in6_addr& peer, const in6_addr& local, unsigned index);
+
+struct Timeout : std::runtime_error {
+    Timeout() : std::runtime_error("IMS prefix unavailable") {}
+};
 
 } // namespace link
 
@@ -47,7 +61,8 @@ public:
         std::function<unsigned()> index;
         std::function<std::string(const link::Args&)> ip = Ip;
         std::function<link::Clock::time_point()> now = link::Clock::now;
-        std::function<link::Prefix(const in6_addr&, unsigned, const link::Stopping&)> solicit;
+        std::function<link::Prefix(const in6_addr&, unsigned, const link::Stopping&,
+                                   const in6_addr*)> solicit;
         std::function<std::string(const std::string&)> read;
         std::function<void(const std::string&, const std::string&)> write;
     };
@@ -58,24 +73,34 @@ public:
     ~Link();
 
     const std::string& Device() const { return profile_.device; }
-    bool Current() const;
-    bool Usable() const;
+    bool Current() const noexcept;
+    bool Usable() const noexcept;
+
+    enum class Maintenance { Current, Renewed, Retry, Lost };
+
+    // Only the registration monitor renews. Media setup reads the deadline
+    // concurrently and must never wait for ModemManager or the router.
+    Maintenance Maintain(const link::Stopping& stopping, const std::function<bool()>& owned) noexcept;
 
     std::string Configure(const std::string& local, const std::vector<std::string>& servers,
                           const std::function<bool()>& stopping);
     bool Close() noexcept;
 
 private:
+    void Lease(link::Clock::time_point received, std::uint32_t seconds);
     unsigned ReadNumber(const std::string& key) const;
     bool NoDefault() const;
     bool Empty() const;
 
     Profile profile_;
     System sys_;
-    unsigned index_ = 0;
+    unsigned index_ = 0, mapping_ = 0;
+    in6_addr local_{}, prefix_{};
+    std::string address_;
     std::vector<link::Args> undo_;
     std::vector<std::pair<std::string, std::string>> saved_;
-    std::optional<link::Clock::time_point> expiry_;
+    link::Clock::time_point renew_ = link::Clock::time_point::max();
+    std::atomic<link::Clock::time_point> expiry_{link::Clock::time_point::max()};
 };
 
 } // namespace imsd::network

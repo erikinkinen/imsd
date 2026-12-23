@@ -37,6 +37,17 @@ bool Session::Healthy() const {
     return !stopping_() && network.Usable() && bearer_.Healthy() && network.Usable();
 }
 
+bool Session::Maintain(std::stop_token stop, const std::function<bool()>& onLink) {
+    auto result = network.Maintain([&] { return stop.stop_requested() || stopping_(); },
+                                    [&] { return bearer_.Healthy() && onLink(); });
+    if (stop.stop_requested()) return true;
+    if (result == Link::Maintenance::Renewed)
+        std::println(std::cerr, "imsd: MT6293 IMS prefix renewed");
+    if (result == Link::Maintenance::Retry)
+        std::println(std::cerr, "imsd: MT6293 IMS prefix renewal deferred");
+    return result != Link::Maintenance::Lost;
+}
+
 bool Session::Close() noexcept {
     bool clean = network.Close();
     return bearer_.Close() && clean;

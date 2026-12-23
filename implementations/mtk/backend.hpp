@@ -15,6 +15,7 @@ public:
     explicit Session(std::function<bool()> stopping);
     void Start(bool gen93, bool transportOnly);
     bool Healthy() const override;
+    bool Maintain(std::stop_token stop, const std::function<bool()>& onLink) override;
     bool Close() noexcept;
     void VerifyIdle() const { bearer_.VerifyIdle(); }
     const std::vector<std::string>& Servers() const override { return bearer_.servers; }

@@ -23,6 +23,12 @@ static void Require(bool ok) {
     if (!ok) throw std::runtime_error("IMS link setup failed");
 }
 
+Clock::time_point Clock::now() {
+    timespec ts{};
+    Require(clock_gettime(CLOCK_BOOTTIME, &ts) == 0);
+    return time_point(std::chrono::seconds(ts.tv_sec) + duration(ts.tv_nsec));
+}
+
 bool Unicast(const in6_addr& addr) {
     // Limit endpoints to 2000::/3 and fc00::/7, including after SLAAC.
     return (addr.s6_addr[0] & 0xe0) == 0x20 || (addr.s6_addr[0] & 0xfe) == 0xfc;
@@ -119,9 +125,11 @@ std::string Ip(const link::Args& args) {
 
 namespace link {
 
-std::optional<Prefix> PrefixFromRa(std::span<const std::uint8_t> data) {
+std::optional<Prefix> PrefixFromRa(std::span<const std::uint8_t> data,
+                                   const in6_addr* active) {
     if (data.size() < 16 || data[0] != 134 || data[1] != 0) return {};
     std::optional<Prefix> prefix;
+    bool withdrawn = false, ambiguous = false;
     data = data.subspan(16);
     while (!data.empty()) {
         if (data.size() < 2) return {};
@@ -141,13 +149,20 @@ std::optional<Prefix> PrefixFromRa(std::span<const std::uint8_t> data) {
         preferred = ntohl(preferred);
         in6_addr network;
         std::memcpy(&network, option.data() + 16, sizeof(network));
-        if (!preferred || preferred > valid || !Unicast(network) ||
+        if (preferred > valid || !Unicast(network) ||
             std::memcmp(network.s6_addr + 8, &in6addr_any, 8)) continue;
+        // A zero preferred lifetime for our current /64 withdraws it.
+        if (!preferred) {
+            if (active && IN6_ARE_ADDR_EQUAL(active, &network)) withdrawn = true;
+            continue;
+        }
         if (prefix) {
-            if (!IN6_ARE_ADDR_EQUAL(&prefix->network, &network)) return {};
+            if (!IN6_ARE_ADDR_EQUAL(&prefix->network, &network)) ambiguous = true;
             prefix->seconds = std::min(prefix->seconds, preferred);
         } else prefix = Prefix{network, preferred};
     }
+    if (withdrawn) return Prefix{*active, 0};
+    if (ambiguous) return {};
     return prefix;
 }
 
@@ -169,7 +184,7 @@ bool MatchesRa(msghdr& msg, const in6_addr& peer, const in6_addr& local, unsigne
 }
 
 static Prefix Solicit(const std::string& device, const in6_addr& local, unsigned index,
-                      const Stopping& stopping) {
+                      const Stopping& stopping, const in6_addr* active) {
     Fd rx(socket(AF_INET6, SOCK_RAW | SOCK_CLOEXEC, IPPROTO_ICMPV6));
     Fd tx(socket(AF_INET6, SOCK_RAW | SOCK_CLOEXEC, IPPROTO_ICMPV6));
     for (int fd : {rx.fd, tx.fd})
@@ -210,10 +225,11 @@ static Prefix Solicit(const std::string& device, const in6_addr& local, unsigned
         Require(n >= 0);
         if (msg.msg_namelen != sizeof(peer) || peer.sin6_family != AF_INET6 ||
             !MatchesRa(msg, peer.sin6_addr, local, index)) continue;
-        auto prefix = PrefixFromRa({data, static_cast<std::size_t>(n)});
-        if (prefix) return *prefix;
+        auto prefix = PrefixFromRa({data, static_cast<std::size_t>(n)}, active);
+        // A poll can span suspend. A reply still queued on wake may be stale.
+        if (prefix && Clock::now() < deadline) return *prefix;
     }
-    throw std::runtime_error("IMS prefix unavailable");
+    throw Timeout();
 }
 
 static std::string ReadFile(const std::string& path) {
@@ -236,17 +252,68 @@ Link::Link(Profile profile, System ops) : profile_(std::move(profile)), sys_(std
     if (!sys_.read) sys_.read = link::ReadFile;
     if (!sys_.write) sys_.write = link::WriteFile;
     if (!sys_.solicit) {
-        sys_.solicit = [this](const in6_addr& local, unsigned index, const link::Stopping& stopping) {
-            return link::Solicit(Device(), local, index, stopping);
+        sys_.solicit = [this](const in6_addr& local, unsigned index, const link::Stopping& stopping,
+                              const in6_addr* active) {
+            return link::Solicit(Device(), local, index, stopping, active);
         };
     }
 }
 
 Link::~Link() { Close(); }
 
-bool Link::Current() const { return index_ && index_ == sys_.index(); }
+bool Link::Current() const noexcept {
+    try {
+        return index_ && index_ == sys_.index() && ReadNumber(profile_.mapping) == mapping_ &&
+               index_ == sys_.index();
+    } catch (...) { return false; }
+}
 
-bool Link::Usable() const { return Current() && (!expiry_ || sys_.now() < *expiry_); }
+bool Link::Usable() const noexcept {
+    try { return Current() && sys_.now() < expiry_.load(); }
+    catch (...) { return false; }
+}
+
+Link::Maintenance Link::Maintain(const link::Stopping& stopping, const std::function<bool()>& owned) noexcept {
+    auto current = [&] { return !stopping() && Usable(); };
+    auto verify = [&] { link::Require(current() && owned() && current()); };
+    try {
+        verify();
+        if (sys_.now() < renew_) return Maintenance::Current;
+        link::Prefix prefix;
+        try {
+            prefix = sys_.solicit(local_, index_, [&] { return !current(); }, &prefix_);
+        } catch (const link::Timeout&) {
+            verify();
+            // Retain only the unexpired lease. Never extend it on silence.
+            renew_ = sys_.now() + std::chrono::seconds(3);
+            return Maintenance::Retry;
+        }
+        auto received = sys_.now();
+        link::Require(prefix.seconds && IN6_ARE_ADDR_EQUAL(&prefix.network, &prefix_));
+        // A shorter lease already limits media setup, even if checking
+        // ownership takes the rest of the advertised lifetime.
+        auto deadline = received + std::chrono::seconds(prefix.seconds);
+        expiry_.store(std::min(expiry_.load(), deadline));
+        link::Require(current() && NoDefault());
+        verify();
+        // The checks above can block on iproute2 and the system bus.
+        // Charge the elapsed time against the new preferred lifetime.
+        auto updated = sys_.now();
+        auto left = std::chrono::floor<std::chrono::seconds>(deadline - updated);
+        link::Require(left.count() > 0);
+        auto seconds = std::to_string(left.count());
+        expiry_.store(std::min(expiry_.load(), updated + left));
+        sys_.ip({"-6", "addr", "change", address_ + "/128", "dev", Device(), "nodad",
+                 "valid_lft", seconds, "preferred_lft", seconds});
+        verify();
+        Lease(updated, static_cast<std::uint32_t>(left.count()));
+        link::Require(current());
+        return Maintenance::Renewed;
+    } catch (...) {
+        expiry_.store(link::Clock::time_point::min());
+        return Maintenance::Lost;
+    }
+}
 
 std::string Link::Configure(const std::string& local, const std::vector<std::string>& servers,
                             const std::function<bool()>& stopping) {
@@ -259,7 +326,8 @@ std::string Link::Configure(const std::string& local, const std::vector<std::str
     undo_.reserve(5);
     index_ = sys_.index();
     try {
-        Require(Current() && ReadNumber(profile_.mapping) < profile_.mappingCount && !(ReadNumber("flags") & IFF_UP));
+        mapping_ = ReadNumber(profile_.mapping);
+        Require(Current() && mapping_ < profile_.mappingCount && !(ReadNumber("flags") & IFF_UP));
         Require(NoDefault() && Empty());
         auto ready = [&] { Require(!stopping() && Usable()); };
         auto setting = [&](const char* key, const char* value) {
@@ -286,14 +354,16 @@ std::string Link::Configure(const std::string& local, const std::vector<std::str
         if (slaac) {
             apply({"-6", "addr", "add", local + "/64", "dev", Device(), "nodad"},
                   {"-6", "addr", "del", local + "/64", "dev", Device()});
-            in6_addr ll{};
-            inet_pton(AF_INET6, local.c_str(), &ll);
-            auto prefix = sys_.solicit(ll, index_, [&] { return stopping() || !Current(); });
+            inet_pton(AF_INET6, local.c_str(), &local_);
+            auto prefix = sys_.solicit(local_, index_, [&] { return stopping() || !Current(); }, nullptr);
+            Require(prefix.seconds != 0);
+            Lease(sys_.now(), prefix.seconds);
             ready();
-            std::memcpy(prefix.network.s6_addr + 8, ll.s6_addr + 8, 8);
+            prefix_ = prefix.network;
+            std::memcpy(prefix.network.s6_addr + 8, local_.s6_addr + 8, 8);
             address = link::Address(prefix.network);
             Require(ValidAddress(address) && std::find(servers.begin(), servers.end(), address) == servers.end());
-            expiry_ = sys_.now() + std::chrono::seconds(prefix.seconds);
+            address_ = address;
             auto seconds = std::to_string(prefix.seconds);
             apply({"-6", "addr", "add", address + "/128", "dev", Device(), "nodad",
                    "valid_lft", seconds, "preferred_lft", seconds},
@@ -340,8 +410,16 @@ bool Link::Close() noexcept {
         link::Require(!Current() || Empty());
     });
     index_ = 0;
-    expiry_.reset();
+    expiry_.store(link::Clock::time_point::max());
+    renew_ = link::Clock::time_point::max();
+    address_.clear();
     return clean;
+}
+
+void Link::Lease(link::Clock::time_point received, std::uint32_t seconds) {
+    auto lifetime = std::chrono::seconds(seconds);
+    expiry_.store(received + lifetime);
+    renew_ = received + lifetime - std::min(lifetime / 2, std::chrono::seconds(60));
 }
 
 unsigned Link::ReadNumber(const std::string& key) const {

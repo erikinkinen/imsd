@@ -4309,11 +4309,14 @@ int RunDaemon(bool session, imsd::Backend& backend) {
     std::jthread monitor;
     if (bearer) {
         monitor = std::jthread([bearer, dev](std::stop_token stop) {
+            auto onLink = [bearer, &dev] { return OnLink(dev, bearer->Address()); };
             while (!stop.stop_requested()) {
                 for (int i = 0; i < 20 && !stop.stop_requested(); ++i)
                     std::this_thread::sleep_for(std::chrono::milliseconds(100));
                 if (stop.stop_requested()) break;
-                if (!bearer->Healthy() || !OnLink(dev, bearer->Address())) {
+                bool healthy = bearer->Maintain(stop, onLink);
+                if (stop.stop_requested()) break;
+                if (!healthy) {
                     g_idle_add([](gpointer) -> gboolean {
                         std::println(std::cerr, "imsd: IMS bearer or link lost");
                         FatalExit = true;

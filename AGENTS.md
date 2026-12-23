@@ -1487,6 +1487,9 @@ directly. The tests use synthetic messages, isolated socket pairs and
 fake network operations. They need no system bus or modem. The RTP
 test also runs a private policy listener for the successful exchange,
 bad replies, missing approval and revocation.
+The link test advances a synthetic clock through renewal, timeout,
+expiry and rollback. The bearer test changes the ModemManager owner,
+registration, bearer and handoff during the exchange on a private peer.
 
 The following modes access hardware. As root, `imsd --check-usim` probes
 the plugin without sending an AKA challenge. The other modes require the
@@ -2399,6 +2402,20 @@ routes on the dedicated interface. For a link-local handoff it solicits
 the advertised IPv6 prefix first. A worker rechecks the owner, registration,
 handoff and interface while the engine runs.
 
+For a link-local handoff the same worker solicits the prefix again
+halfway through its preferred lifetime or 60 seconds before expiry,
+whichever comes later. The deadline uses `CLOCK_BOOTTIME`, including
+time asleep. The monitor sets no wake alarm and listens for router
+advertisements only during a solicitation.
+On timeout the worker can retry after three seconds while the original
+lease remains valid. It checks the bearer, interface index, CCMNI mapping
+and installed address before and after the exchange. A matching /64
+updates only the lifetimes of the original /128. A shorter lease limits
+media setup immediately. An extension takes effect after the address
+update and a final ownership check. A withdrawal, a replacement prefix,
+expiry or a failed update ends the session. A static handoff skips
+solicitation altogether.
+
 Media uses a connected UDP socket on port 50004 bound to that interface.
 A policy rule at priority 10740 selects table 1074 for the negotiated
 address and port pair. Both must be free. imsd passes the descriptor
@@ -2463,6 +2480,9 @@ in the optional audio targets or remote server name.
 
 MT6293 suppresses the detailed logs below. Look for `MT6293 IMS bearer ready`,
 `IMS registration active` or `inactive`, and `MT6293 IMS bearer released`.
+`MT6293 IMS prefix renewed` confirms the address update.
+`MT6293 IMS prefix renewal deferred` means a solicitation timed out
+with the old lease still valid. Expiry reports `IMS bearer or link lost`.
 Failures report `MT6293 IMS session failed`, `IMS bearer or link lost`,
 `IMS engine stopped with an error`, `cannot establish IMS media route`,
 `IMS media or IPsec cleanup incomplete` or `IMS bearer cleanup incomplete`.

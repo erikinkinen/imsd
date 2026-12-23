@@ -65,11 +65,26 @@ void PrefixTests() {
         wrong[off] = static_cast<std::uint8_t>(value);
         Check(!net::PrefixFromRa(wrong), "unsafe prefix");
     }
+    auto withdrawn = ra;
+    withdrawn[27] = 0;
+    auto active = Address("2001:db8:1::"), other = Address("2001:db8:2::");
+    Check(!net::PrefixFromRa(withdrawn) && !net::PrefixFromRa(withdrawn, &other), "unrelated withdrawal");
+    auto zero = net::PrefixFromRa(withdrawn, &active);
+    Check(zero && !zero->seconds, "active prefix withdrawn");
+    auto contradictory = ra;
+    contradictory.insert(contradictory.end(), withdrawn.begin() + 16, withdrawn.end());
+    zero = net::PrefixFromRa(contradictory, &active);
+    Check(zero && !zero->seconds, "duplicate cannot override withdrawal");
+    contradictory.push_back(1);
+    Check(!net::PrefixFromRa(contradictory, &active), "invalid trailing option even on withdrawal");
     append("2001:db8:1::", 30);
     prefix = net::PrefixFromRa(ra);
     Check(prefix && prefix->seconds == 30, "shortest preferred lifetime");
     append("2001:db8:2::", 20);
     Check(!net::PrefixFromRa(ra), "ambiguous prefix");
+    withdrawn.insert(withdrawn.end(), ra.end() - 32, ra.end());
+    zero = net::PrefixFromRa(withdrawn, &active);
+    Check(zero && !zero->seconds, "withdrawal accompanied by a replacement prefix");
     ra.resize(48);
     ra.insert(ra.end(), 3, 0);
     Check(!net::PrefixFromRa(ra), "invalid trailing option");
@@ -125,7 +140,7 @@ struct Fake {
     std::vector<net::Args> commands;
     int fail = -1;
     bool defaultRoute{}, addrBusy{}, failSolicit{}, failWrite{}, failFlush{}, failRemove{};
-    unsigned writes{}, sent{};
+    unsigned writes{}, sent{}, lifetime{60};
 
     Link::System Ops() {
         return {
@@ -143,14 +158,14 @@ struct Fake {
                 return {};
             },
             .now = [&] { return now; },
-            .solicit = [&](const in6_addr& ll, unsigned idx, const net::Stopping& stop) {
+            .solicit = [&](const in6_addr& ll, unsigned idx, const net::Stopping& stop, const in6_addr*) {
                 Check(net::Address(ll) == "fe80::4" && idx == index && !stop(), "solicitation source");
                 ++sent;
                 Check(files.at("addr_gen_mode") == "1\n" && files.at("accept_ra") == "0\n" &&
                       files.at("router_solicitations") == "0\n" && files.at("disable_ipv6") == "0\n" &&
                       files.at("autoconf") == "0\n", "kernel SLAAC disabled before solicitation");
-                if (failSolicit) throw std::runtime_error("timeout");
-                return net::Prefix{Address("2001:db8::"), 60};
+                if (failSolicit) throw net::Timeout();
+                return net::Prefix{Address("2001:db8::"), lifetime};
             },
             .read = [&](const std::string& path) { return files.at(path.substr(path.rfind('/') + 1)); },
             .write = [&](const std::string& path, const std::string& value) {
@@ -234,11 +249,127 @@ void LinkTests() {
           network.files == original, "destructor restored static link");
 }
 
+void RenewalTests() {
+    using namespace std::chrono_literals;
+    using enum Link::Maintenance;
+    auto running = [] { return false; };
+    auto owned = [] { return true; };
+    {
+        Fake network;
+        Link link(network.Ops());
+        link.Configure(local, proxies, running);
+        network.now += 24h;
+        Check(link.Maintain(running, owned) == Current && !network.sent && network.commands.size() == 4,
+              "static address has no lease");
+    }
+    {
+        Fake network;
+        network.lifetime = 600;
+        Link link(network.Ops());
+        link.Configure("fe80::4", proxies, running);
+        network.now += 539s;
+        Check(link.Maintain(running, owned) == Current && network.sent == 1, "long lease");
+        network.now += 1s;
+        network.lifetime = 12;
+        Check(link.Maintain(running, owned) == Renewed && network.commands.back().back() == "12",
+              "apply reduced lifetime");
+        network.now += 6s;
+        network.failSolicit = true;
+        Check(link.Maintain(running, owned) == Retry && link.Usable(), "retry shortened lease");
+        network.now += 6s;
+        Check(!link.Usable() && link.Maintain(running, owned) == Lost && network.sent == 3,
+              "silence cannot extend a shortened lease");
+    }
+    {
+        Fake network;
+        Link link(network.Ops());
+        link.Configure("fe80::4", proxies, running);
+        network.now += 29s;
+        Check(link.Maintain(running, owned) == Current && network.sent == 1, "too early to renew");
+        network.now += 1s;
+        network.failSolicit = true;
+        Check(link.Maintain(running, owned) == Retry && network.sent == 2, "lost RA keeps current lease");
+        network.now += 2s;
+        Check(link.Maintain(running, owned) == Current && network.sent == 2, "bounded retry");
+        network.now += 1s;
+        network.failSolicit = false;
+        int visits = 0;
+        Check(link.Maintain(running, [&] {
+            if (++visits == 2) network.now += 1500ms;
+            return true;
+        }) == Renewed, "same prefix renewed");
+        Check(visits == 3 && network.sent == 3 && network.commands.size() == 6 &&
+              network.commands.back() == net::Args{"-6", "addr", "change", local + "/128", "dev",
+                  "ccmni-ims0", "nodad", "valid_lft", "58", "preferred_lft", "58"},
+              "charge verification time, keep all routes");
+        network.now += 29s;
+        Check(link.Usable() && link.Maintain(running, owned) == Renewed && network.sent == 4,
+              "renewed past original expiry");
+        network.now += 60s;
+        Check(!link.Usable() && link.Maintain(running, owned) == Lost && network.sent == 4,
+              "no resurrection after suspend past expiry");
+        Check(link.Close() && network.commands.size() == 13, "one rollback after repeated renewals");
+    }
+    for (std::string_view failure : {"owner", "address", "index", "mapping", "missing", "cancel",
+                                     "expired", "late", "withdrawn", "changed", "default", "write", "after",
+                                     "short", "silence", "cancelled timeout", "error"}) {
+        Fake network;
+        auto ops = network.Ops();
+        bool valid = true, stop = false;
+        auto solicit = ops.solicit;
+        ops.solicit = [&](const in6_addr& ll, unsigned idx, const net::Stopping& cancelled,
+                          const in6_addr* active) {
+            auto prefix = solicit(ll, idx, cancelled, active);
+            if (!active) return prefix;
+            Check(net::Address(*active) == "2001:db8::", "watched prefix");
+            if (failure == "address") valid = false;
+            if (failure == "index") network.index++;
+            if (failure == "mapping") network.files["ccmni_id"] = "8";
+            if (failure == "missing") network.files["ccmni_id"] = "-1";
+            if (failure == "cancel") stop = true;
+            if (failure == "late") network.now += 30s;
+            if (failure == "withdrawn") prefix.seconds = 0;
+            if (failure == "changed") prefix.network = Address("2001:db8:1::");
+            if (failure == "default") network.defaultRoute = true;
+            if (failure == "write") network.fail = 5;
+            if (failure == "short") prefix.seconds = 2;
+            if (failure == "silence" || failure == "cancelled timeout") {
+                if (failure == "silence") network.now += 30s;
+                else stop = true;
+                throw net::Timeout();
+            }
+            if (failure == "error") throw std::runtime_error("socket error");
+            return prefix;
+        };
+        Link link(std::move(ops));
+        link.Configure("fe80::4", proxies, running);
+        if (failure == "owner") valid = false;
+        network.now += failure == "expired" ? 60s : 30s;
+        int checks = 0;
+        bool expiredWhileChecking = false;
+        Check(link.Maintain([&] { return stop; }, [&] {
+            ++checks;
+            if (failure == "short" && checks == 2) {
+                network.now += 2s;
+                expiredWhileChecking = !link.Usable();
+            }
+            return valid && (failure != "after" || checks != 3);
+        }) == Lost && !link.Usable(), "reject stale or failed lease");
+        if (failure == "short") Check(expiredWhileChecking, "expiry visible before verification returns");
+        Check(network.sent == (failure == "owner" || failure == "expired" ? 1u : 2u), "no stale solicitation");
+        Check(network.commands.size() == (failure == "after" ? 6u : 5u), "no unrelated link change");
+        Check(link.Close(), "failed renewal cleanup");
+        if (failure == "index" || failure == "mapping" || failure == "missing")
+            Check(network.commands.size() == 5 && network.writes == 5, "replacement link untouched");
+    }
+}
+
 } // namespace
 
 int main() {
     PrefixTests();
     EnvelopeTests();
     LinkTests();
-    std::puts("PASS MT6293 IPv6 handoff, RA, SLAAC, address lifetimes and link rollback");
+    RenewalTests();
+    std::puts("PASS MT6293 IPv6 handoff, RA, SLAAC renewal, expiry and link rollback");
 }

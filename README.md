@@ -55,10 +55,17 @@ roaming status ends the session. ModemManager continues to handle SMS.
 
 The backend takes its local address and IPv6 proxies from the connected
 bearer. It ignores `DEV`, `LOCAL`, `PCSCF`, `PCSCF_DISCOVERED`, `RESUME`
-and `RTP_PORT`. It disables SIP and media dumps. The link closes on loss
-of the original modem service, bearer, address or preferred prefix lifetime.
-It does not renew the prefix. Media peers must be unicast IPv6 literals
-in the SDP answer. Expanded and compressed forms select the same route.
+and `RTP_PORT`. It disables SIP and media dumps. Media peers must be unicast
+IPv6 literals in the SDP answer. Expanded and compressed forms select the
+same route.
+
+When the modem supplies a link-local address, imsd solicits the IPv6
+prefix and renews the same address before its preferred lifetime ends.
+Time asleep counts toward expiry. The monitor sets no wake alarm.
+A missing reply leaves the existing deadline in force. Loss of the
+original modem service, bearer or address ends the session, as does a
+withdrawn, changed or expired prefix. Start a new session to use a new
+prefix. A static address from the modem needs no renewal.
 
 For a firewall that requires per-call authorization, set
 `MT6293_RTP_POLICY=1` and provide a local policy service following

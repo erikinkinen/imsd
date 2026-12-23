@@ -409,6 +409,60 @@ void Lifecycle() {
         else Check(!std::filesystem::exists(mock.files.Path("at-bearer")), "marker left on failure");
     }
 }
+
+void MonitorIdentity() {
+    using namespace std::chrono_literals;
+    for (std::string_view failure : {"none", "owner", "operator", "registration", "disconnected",
+                                     "handoff", "address", "post"}) {
+        Mock mock;
+        auto running = [] { return false; };
+        Bearer bearer(running, [] { return true; }, mock.Runtime());
+        bearer.Connect(false, false);
+        mock.active = true;
+        link::Clock::time_point now{};
+        bool installed = true;
+        unsigned changes = 0, checks = 0;
+        Link network({
+            .index = [] { return 9u; },
+            .ip = [&](const link::Args& args) -> std::string {
+                Check(std::find(args.begin(), args.end(), Device) != args.end(), "outside IMS");
+                if (args[2] == "change") {
+                    Check(args[1] == "addr" && args[3] == "2001:db8::4/128", "unexpected address");
+                    changes++;
+                    if (failure == "post") mock.ownerChanged = true;
+                }
+                return {};
+            },
+            .now = [&] { return now; },
+            .solicit = [&](const in6_addr&, unsigned, const link::Stopping&, const in6_addr* active) {
+                if (active) {
+                    if (failure == "owner") mock.ownerChanged = true;
+                    if (failure == "registration") mock.nonLte = true;
+                    if (failure == "disconnected") mock.connected = false;
+                    if (failure == "operator") mock.operatorCode = "00102";
+                    if (failure == "handoff") mock.files.Put("imsd.env", Set(Info, "::3", "::5"));
+                    if (failure == "address") installed = false;
+                }
+                in6_addr addr{};
+                Check(inet_pton(AF_INET6, "2001:db8::", &addr) == 1, "prefix");
+                return link::Prefix{addr, 60};
+            },
+            .read = [](const std::string&) { return "0\n"; },
+            .write = [](const std::string&, const std::string&) {},
+        });
+        Check(network.Configure(bearer.local, bearer.servers, running) == "2001:db8::4", "SLAAC address");
+        now += 30s;
+        auto result = network.Maintain(running, [&] {
+            ++checks;
+            return bearer.Healthy() && installed;
+        });
+        bool ok = failure == "none";
+        Check(result == (ok ? Link::Maintenance::Renewed : Link::Maintenance::Lost) &&
+              network.Usable() == ok, "stale session remained usable");
+        Check(changes == (ok || failure == "post" ? 1u : 0u) && checks == changes + 2, "stale update");
+        Check(network.Close() && bearer.Close() && !mock.bad, "cleanup");
+    }
+}
 } // namespace
 
 int main() {
@@ -417,5 +471,6 @@ int main() {
     Platforms();
     Registration();
     Lifecycle();
-    std::puts("PASS MT6293 handoff validation, Gen93 controls and isolated GDBus bearer lifecycle");
+    MonitorIdentity();
+    std::puts("PASS MT6293 handoff, Gen93 controls, isolated GDBus lifecycle and renewal ownership");
 }

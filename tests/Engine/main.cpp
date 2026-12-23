@@ -1379,6 +1379,15 @@ int main() {
         Check(m.State() == CallState::Active, "active after the deadline race");
     }
 
+    {
+        imsd::util::Rng rng(101);
+        CallMachine m(c, rng, "ordinary", "0123456789", 50004, false, false, {}, imsd::msg::DialPlan::OrdinaryVoice);
+        auto start = m.Start();
+        Check(Sent(start, "INVITE sip:0123456789;phone-context=") != nullptr, "ordinary call leaves the national prefix intact");
+        auto redirect = m.OnInviteResponse(Alt380(m.CallId(), EmergencyXml));
+        Check(Sent(redirect, "ACK ") && !Sent(redirect, "INVITE ") && m.Terminated(), "ordinary call leaves emergency routing to its caller");
+    }
+
     // ---- network 380 with the emergency indication upgrades a plain call
     //      to sos; if that also fails the chain ends (plain already tried)
     {

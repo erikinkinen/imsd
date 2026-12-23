@@ -498,6 +498,9 @@ esac
 # the idle) or the reader's failure (failed: exit 1, the restart runs
 # discovery again). The hand-off is written on every run.
 printf 'DEV=%s\nLOCAL=%s\nPCSCF_DISCOVERED=%s\nPCSCF_DISCOVERY=%s\n' "$IFACE" "$ADDR" "$DISCOVERED" "$DISCOVERY" > /run/imsd.env
+if [ "${MM_IMS_PROVIDER:-$(envval MM_IMS_PROVIDER)}" = 1 ]; then
+    printf 'MM_MODEM_PATH=/org/freedesktop/ModemManager1/Modem/%s\n' "$MODEM" >> /run/imsd.env
+fi
 log "wrote /run/imsd.env: DEV=$IFACE LOCAL=$ADDR PCSCF_DISCOVERED=$DISCOVERED PCSCF_DISCOVERY=$DISCOVERY"
 
 # ---- open the IMS protected ports in the firewall (rung 5b root cause,

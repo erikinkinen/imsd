@@ -32,6 +32,8 @@ public:
     virtual const std::vector<std::string>& Servers() const = 0;
     virtual bool Healthy() const = 0;
     virtual bool Maintain(std::stop_token stop, const std::function<bool()>& onLink) = 0;
+    virtual const std::string& ModemPath() const = 0;
+    virtual const std::string& ManagerOwner() const = 0;
     virtual bool Interrupted(mm::Loss loss) const noexcept = 0;
 };
 

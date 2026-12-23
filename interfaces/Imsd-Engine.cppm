@@ -439,9 +439,9 @@ export namespace imsd::engine {
         // outgoing call and accepted from an inbound offer, in preference
         // order; empty = the sdp module's defaults.
         CallMachine(const imsd::msg::Context& ctx, imsd::util::Rng& rng, std::string uni, std::string number, int rtpPort, bool precond, bool emergency = false,
-                    std::vector<std::string> codecs = {})
+                    std::vector<std::string> codecs = {}, imsd::msg::DialPlan plan = imsd::msg::DialPlan::Legacy)
             : ctx_(ctx), rng_(rng), uni_(std::move(uni)), number_(std::move(number)),
-              rtpPort_(rtpPort), precond_(precond), codecs_(std::move(codecs)), attemptSos_(emergency) {
+              rtpPort_(rtpPort), precond_(precond), codecs_(std::move(codecs)), plan_(plan), attemptSos_(emergency) {
             ResetDialog();
         }
 
@@ -878,6 +878,7 @@ export namespace imsd::engine {
         int rtpPort_;
         bool precond_;
         std::vector<std::string> codecs_;   // CODECS override; empty = defaults
+        imsd::msg::DialPlan plan_ = imsd::msg::DialPlan::Legacy;
         Direction direction_ = Direction::Outgoing;
         CallState state_ = CallState::Dialing;
         std::string reason_ = "outgoing";
@@ -912,7 +913,7 @@ export namespace imsd::engine {
         void ResetDialog() {
             d_ = {};
             d_.ruri = attemptSos_ ? std::string(imsd::msg::SosUrn)
-                                  : imsd::msg::RuriFor(number_, ctx_.id.domain);
+                                  : imsd::msg::RuriFor(number_, ctx_.id.domain, plan_);
             d_.callid = std::format("{}@{}", rng_.Token(20), ctx_.local);
             d_.itag = rng_.Token(10);
             d_.invBranch = rng_.Token(20);
@@ -982,7 +983,7 @@ export namespace imsd::engine {
         //    arbitrary redirect would put a non-emergency call through to a
         //    PSAP.
         std::optional<bool> FallbackTo(int code, std::string_view msg) const {
-            if (userCancelled_) return std::nullopt;
+            if (userCancelled_ || plan_ == imsd::msg::DialPlan::OrdinaryVoice) return std::nullopt;
             if (attemptSos_) return plainTried_ ? std::nullopt : std::optional(false);
             if (code == 380 && !sosTried_ && imsd::sip::Body(msg).contains("emergency")) return true;
             return std::nullopt;

@@ -165,6 +165,22 @@ Do not run it alongside a real `ofonod`.
 Call control is polkit's `net.catcrafts.IMS1.Voice`: the active local
 session and root may place, answer and end calls; an ssh login may not.
 
+### Experimental ModemManager voice provider
+
+With a ModemManager build that supports the experimental
+`org.freedesktop.ModemManager1.IMSProvider` interface, set
+`MM_IMS_PROVIDER=1` for `imsd.service`. A dialer can then use
+ModemManager's standard Voice and Call interfaces. ModemManager applies
+its voice authorization policy. Only its current system-bus owner can
+read the provider snapshots or request call control.
+
+The provider accepts one ordinary call at a time. Outgoing numbers have
+5 to 15 digits and an optional leading `+`. National numbers retain their
+trunk prefix and use the home domain as the phone context. Emergency
+calls stay with ModemManager. This path does not provide emergency
+service or SMS. A provider dial requires a live IMS registration. Losing
+the ModemManager owner ends the session.
+
 ## SMS over IMS
 
 Off unless `SMS_OVER_IMS=1` is set in `/etc/imsd.env`. On, imsd sends texts
@@ -185,6 +201,8 @@ Configuration is environment variables in `/etc/imsd.env`, none are required.
 |---|---|---|
 | `IMSD_BACKEND` | `qmi` | Select `qmi` or `mtk-soc`. The legacy name `mt6293` remains valid. |
 | `MT6293_AUTO_ATTACH` | `0` | With the MediaTek SoC backend and `--wait-ready`, set to `1` to request packet attachment on an eligible detached modem. |
+| `MM_IMS_PROVIDER` | `0` | Set to `1` to provide ordinary voice calls to a compatible ModemManager on the system bus. Disabled in `--session` mode. |
+| `MM_MODEM_PATH` | *(from the IMS bearer)* | ModemManager modem object path for the provider. The QMI service gets it from `ims-pdn-up.sh`. A manual QMI launch must supply it. The MediaTek SoC backend always uses the modem selected at bearer activation. |
 | `MT6293_RTP_POLICY` | `0` | Set to `1` to require local firewall approval, report media counters over the private connection and log numeric INVITE responses and the selected codec. |
 | `PCSCF` | *(the first of `PCSCF_DISCOVERED`)* | P-CSCF address (IPv6), exactly one — not a comma-separated list — in RFC 5952 §4 form (lowercase, leading zeros dropped, the longest zero run compressed, no brackets — what `ip` prints for a plain IPv6 address; an IPv4-mapped address only as hex, `::ffff:a00:1` — the dotted spelling RFC 5952 §5 and `ip` use for it is refused); upper case, leading zeros, an uncompressed run or brackets are refused at start with the spelling to use (in the packaged unit the bring-up script refuses brackets first, with the rule), a dotted-quad tail with the rule; before 1.0.0 an upper-case, zero-padded or uncompressed `PCSCF=` matched no SA in `ip xfrm`'s text and registered fresh at every restart — an upgraded phone with such a setting stops at start with the spelling to use. Set, it wins over `PCSCF_DISCOVERED`. It is where a fresh registration goes; a registration resumed from the kernel's SAs stays on the P-CSCF it was made to until its next fresh registration. With neither this nor `PCSCF_DISCOVERED` there is no fresh registration: a phone with nothing to resume idles (`idle: no P-CSCF …`), unless a resume failed with its pair still resumable, or the reader did not answer (`PCSCF_DISCOVERY=failed`): those exit non-zero for systemd's restart |
 | `PCSCF_DISCOVERED` | *(from the PDN's PCO)* | the IPv6 P-CSCF list the network put in the ims PDN's PCO, comma-separated in the order the modem reports it; the first entry `CanonicalIp6` accepts is used when `PCSCF` is unset. The packaged service gets it via `/run/imsd.env` from `ims-pdn-up.sh`, which reads it from the modem with `imsd-pcscf` (at most eight; it routes the first; imsd routes the P-CSCF it uses — the fresh target, the resumed SA peer — itself as well); entries `CanonicalIp6` does not read — an IPv4 address, a name, an IPv6 literal with a zone or a dotted-quad tail (an IPv4-mapped entry in hex only) — are ignored (logged by the engine when the daemon goes on to register); `PCSCF_DISCOVERY=found|none|failed|skipped` beside it says how the list came to be — `failed` (the reader did not answer) makes a daemon with nothing to resume exit 1 for the restart instead of idling. In `/etc/imsd.env` it is a bench seam |

@@ -66,6 +66,7 @@ import ImsdBus;
 #include "mtk/card.hpp"
 #include "network/xfrm.hpp"
 #include "pipewire-targets.hpp"
+#include "mm/ims-provider.hpp"
 
 namespace {
 
@@ -1000,12 +1001,10 @@ std::optional<PersistedState> LoadState() {
 }
 
 // ---- daemon-level shared state (main thread only) -------------------------
-struct CallInfo {
-    std::string uni, number, state, reason;
-    std::int64_t startedAt = 0;
-    std::int64_t answeredAt = 0;
-    std::string direction = "outgoing";
-};
+using imsd::CallInfo;
+class Engine;
+using Provider = imsd::provider::Provider;
+std::shared_ptr<Provider> ModemProvider;
 struct StatusSnapshot {
     bool registered = false;
     std::string local, pcscf, ppi;
@@ -1492,6 +1491,7 @@ gboolean OnIdleEvent(gpointer data) {
             Calls[ev->info.uni] = ev->info;
             HoldSleepOff(CallLock, true);
             EmitSignal("CallAdded", g_variant_new("(s@a{sv})", ev->info.uni.c_str(), CallVariant(ev->info)));
+            if (ModemProvider) ModemProvider->Changed();
             break;
         }
         case Event::Type::State: {
@@ -1502,20 +1502,24 @@ gboolean OnIdleEvent(gpointer data) {
                 if (ev->state == "active" && it->second.answeredAt == 0) it->second.answeredAt = NowEpoch();
             }
             EmitSignal("CallStateChanged", g_variant_new("(sss)", ev->uni.c_str(), ev->state.c_str(), ev->reason.c_str()));
+            if (ModemProvider) ModemProvider->Changed();
             break;
         }
         case Event::Type::Deleted:
             Calls.erase(ev->uni);
             HoldSleepOff(CallLock, !Calls.empty());
             EmitSignal("CallDeleted", g_variant_new("(s)", ev->uni.c_str()));
+            if (ModemProvider) ModemProvider->Changed();
             break;
         case Event::Type::Registration:
             if (NativePdn) std::println(std::cerr, "imsd: IMS registration {}", ev->status.registered ? "active" : "inactive");
             StatusSnap = ev->status;
             EmitSignal("RegistrationChanged", g_variant_new("(b)", ev->status.registered ? TRUE : FALSE));
+            if (ModemProvider) ModemProvider->Changed();
             break;
         case Event::Type::Status:
             StatusSnap = ev->status;
+            if (ModemProvider) ModemProvider->Changed();
             break;
         case Event::Type::Fatal:
             if (NativePdn) std::println(std::cerr, "imsd: IMS engine stopped with an error");
@@ -1563,9 +1567,9 @@ void PostEvent(std::unique_ptr<Event> ev) {
 }
 
 // ================= engine ==================================================
-class Engine {
+class Engine : public imsd::provider::VoiceControl {
 public:
-    explicit Engine(imsd::Backend& backend) : backend_(backend) {
+    Engine(imsd::Backend& backend, bool provideVoice) : provideVoice_(provideVoice), backend_(backend) {
         // The P-CSCF a fresh registration goes to: PCSCF= when set, else the
         // first address the bring-up read from the PDN's PCO
         // (PCSCF_DISCOVERED=); no baked-in default — carrier infrastructure.
@@ -1675,21 +1679,29 @@ public:
         cmds_.push_back({Cmd::Kind::Dial, uni, number});
         return uni;
     }
+    bool Emergency(std::string_view number) const override { return imsd::msg::IsEmergency(number, emergencyExtra_); }
     // Called after the engine thread joins. Never discard an existing
     // refusal schedule or Retry-After by acquiring a different address.
     bool MayRecover(bool waitReady, bool stopping) const {
         return imsd::mm::MayRecover(waitReady, registered_, recovery_.Holds(Boot()).Any(), stopping);
     }
 
-    void HangUp(const std::string& uni) {
+    bool VoiceAvailable() const override { return !quit_.load() && Boot() < voiceUntil_.load(); }
+    std::string DialRegistered(const std::string& number) override {
+        std::scoped_lock g(cmdLock_);
+        std::string uni = std::format("ims-call-{}", ++callSeq_);
+        cmds_.push_back({Cmd::Kind::DialRegistered, uni, number, {}, false, voiceUntil_.load()});
+        return uni;
+    }
+    void HangUp(const std::string& uni) override {
         std::scoped_lock g(cmdLock_);
         cmds_.push_back({Cmd::Kind::HangUp, uni, {}});
     }
-    void Accept(const std::string& uni) {
+    void Accept(const std::string& uni) override {
         std::scoped_lock g(cmdLock_);
         cmds_.push_back({Cmd::Kind::Accept, uni, {}});
     }
-    void SendDtmf(const std::string& uni, const std::string& tones) {
+    void SendDtmf(const std::string& uni, const std::string& tones) override {
         std::scoped_lock g(cmdLock_);
         cmds_.push_back({Cmd::Kind::Dtmf, uni, tones});
     }
@@ -1769,6 +1781,7 @@ public:
         OnRegistered();
 
         while (!quit_.load()) {
+            CheckVoiceFlow();
             if (auto cmd = PopCmd()) { HandleCmd(*cmd); continue; }
             for (Inbound& in : server_.Poll()) {
                 reply_ = in.reply;
@@ -1816,10 +1829,11 @@ public:
 
 private:
     struct Cmd {
-        enum class Kind { Dial, HangUp, Accept, Dtmf, SendSms, Stop } kind;
+        enum class Kind { Dial, DialRegistered, HangUp, Accept, Dtmf, SendSms, Stop } kind;
         std::string uni, arg;        // arg: the number to dial, the tones, or a short message's destination
         std::string text;            // SendSms: the text
         bool statusReport = false;   // SendSms: ask the SC for a status report
+        double voiceUntil = 0;       // DialRegistered: grant seen by the bus thread
     };
     struct Stopping {};   // the engine was told to stop while a bring-up waited
 
@@ -1959,6 +1973,11 @@ private:
     std::string route_, ppi_, ss_;
     std::string simOperator_;   // the SIM's operator id as read at bring-up: MCC then MNC
     bool registered_ = false;
+    // The provider exposes a usable client flow. The frozen registration
+    // flag may stay set across a reconnect or a sleep past the grant.
+    const bool provideVoice_;
+    double grantUntil_ = 0;
+    std::atomic<double> voiceUntil_{0};
     SipFlow sip_;
     ServerPorts server_;
     std::string subCallid_;   // live reg-event subscription dialog (empty: none)
@@ -2487,7 +2506,7 @@ private:
         if (reg_.authNonce.empty()) Log("state file holds no challenge answer (pre-0.3.11): the refresh carries an empty digest");
         auto [okMsg, used] = Reregister(reg_.callid, reg_.ftag, reg_.cseq + 1);
         reg_.cseq = used;
-        if (auto e = imsd::sip::GrantedExpires(okMsg)) reg_.expiry = *e;
+        ReadLifetime(okMsg, reg_.expiry);
         UpdateRouteAndPpi(okMsg);
         LogBindings(okMsg);
         PersistState(reg_, route_, ppi_, ctx_.aor, ctx_.transport, pcscf_);
@@ -2718,7 +2737,7 @@ private:
         reg_.spiUc = spiUc; reg_.spiUs = spiUs;
         reg_.authNonce = *nonceB64; reg_.authCnonce = cnonce; reg_.authResponse = response;
         reg_.securityServer = ss_;
-        reg_.expiry = imsd::sip::GrantedExpires(ok).value_or(0);
+        ReadLifetime(ok, 0);
         DumpRaw("imsd-register-200.raw", ok);
         // The Route for everything over this registration is the P-CSCF it
         // was made at — never a previous one's, after a move from the
@@ -2947,7 +2966,7 @@ private:
             RefreshPani();
             auto [msg, used] = Reregister(reg_.callid, reg_.ftag, reg_.cseq + 1);
             reg_.cseq = used;
-            if (auto e = imsd::sip::GrantedExpires(msg)) reg_.expiry = *e;
+            ReadLifetime(msg, reg_.expiry);
             PersistState(reg_, route_, ppi_, ctx_.aor, ctx_.transport, pcscf_);
             Log(std::format("keepalive re-REGISTER ok (cseq {})", used));
             OnRegistered();
@@ -2983,6 +3002,7 @@ private:
     // the thresholds and the pacing (a dead PDN must not turn this into a
     // hot loop; a carrier that refuses fresh SAs must not be hammered).
     void MaybeReconnect() {
+        CheckVoiceFlow();
         if (call_ || sip_.Alive() || portPs_ == 0 || reg_.callid.empty()) return;
         auto plan = recovery_.Next(Boot());
         if (plan.at > Boot()) return;
@@ -3118,7 +3138,7 @@ private:
             RefreshPani();
             auto [msg, used] = Reregister(reg_.callid, reg_.ftag, reg_.cseq + 1);
             reg_.cseq = used;
-            if (auto e = imsd::sip::GrantedExpires(msg)) reg_.expiry = *e;
+            ReadLifetime(msg, reg_.expiry);
             UpdateRouteAndPpi(msg);
             LogBindings(msg);
             PersistState(reg_, route_, ppi_, ctx_.aor, ctx_.transport, pcscf_);
@@ -3289,6 +3309,12 @@ private:
         PostEvent(std::move(ev));
     }
 
+    void ReadLifetime(std::string_view response, long previous) {
+        auto expires = imsd::sip::GrantedExpires(response);
+        reg_.expiry = expires.value_or(previous);
+        if (provideVoice_) grantUntil_ = imsd::provider::GrantDeadline(Boot(), expires, previous);
+    }
+
     // After a registration succeeds — bring-up, a keepalive refresh, a
     // reconnect + refresh, or a fresh recovery: the status (a signal only
     // when it changes), the timers, the recovery policy, the reg-event
@@ -3448,6 +3474,12 @@ private:
     }
 
     // ---- command handling -------------------------------------------------
+    void RefuseDial(const Cmd& c) {
+        PostAdded(CallInfo{c.uni, c.arg, "terminated", "error", NowEpoch(), 0});
+        PostState(c.uni, "terminated", "error");
+        PostDeleted(c.uni);
+    }
+
     // A Dial while a call exists: refused, unless it is an emergency dial,
     // which preempts whatever exists (TS 22.101) — released, and abandoned
     // if it lingers awaiting a CANCEL's 487 (the late final is ignored by
@@ -3456,10 +3488,7 @@ private:
         if (!call_) return true;
         if (!emergency) {
             Log(std::format("dial({}) refused: call in progress", c.arg));
-            CallInfo bad{c.uni, c.arg, "terminated", "error", NowEpoch(), 0};
-            PostAdded(bad);
-            PostState(c.uni, "terminated", "error");
-            PostDeleted(c.uni);
+            RefuseDial(c);
             return false;
         }
         Log(std::format("emergency dial: preempting call {}", call_->Uni()));
@@ -3471,8 +3500,16 @@ private:
 
     void HandleCmd(const Cmd& c) {
         if (c.kind == Cmd::Kind::Stop) { quit_.store(true); return; }
-        if (c.kind == Cmd::Kind::Dial) {
-            bool emergency = imsd::msg::IsEmergency(c.arg, emergencyExtra_);
+        if (c.kind == Cmd::Kind::Dial || c.kind == Cmd::Kind::DialRegistered) {
+            bool emergency = Emergency(c.arg);
+            const bool ordinary = c.kind == Cmd::Kind::DialRegistered;
+            // A provider dial is for the current grant only. It must not
+            // preempt a call, trigger recovery or run after a new REGISTER.
+            auto stale = [&] {
+                return ordinary && (emergency || !registered_ || !sip_.Alive() ||
+                                    !VoiceAvailable() || c.voiceUntil != voiceUntil_.load());
+            };
+            if (stale()) return RefuseDial(c);
             if (!ClearForDial(c, emergency)) return;
             // a dead client flow fails the INVITE instantly — give the
             // recovery path one immediate shot first: user action cuts the
@@ -3488,11 +3525,13 @@ private:
                 if (!ClearForDial(c, emergency)) return;
             }
             RefreshPani();
+            if (stale()) return RefuseDial(c);
             if (emergency)
                 Log(std::format("EMERGENCY dial ({}): urn:service:sos over the live registration, "
                                 "fallback plain INVITE — stage 1, no emergency registration/PDN; "
                                 "carrier-side behavior UNVERIFIED", c.arg));
-            call_.emplace(ctx_, rng_, c.uni, c.arg, rtpPort_, precond_, emergency, codecs_);
+            call_.emplace(ctx_, rng_, c.uni, c.arg, rtpPort_, precond_, emergency, codecs_,
+                          ordinary ? imsd::msg::DialPlan::OrdinaryVoice : imsd::msg::DialPlan::Legacy);
             CallInfo info{c.uni, c.arg, "dialing", "outgoing", NowEpoch(), 0};
             PostAdded(info);
             bool ok = Execute(call_->Start());
@@ -4002,7 +4041,17 @@ private:
     }
 
     // ---- events -----------------------------------------------------------
+    void CheckVoiceFlow() {
+        if (provideVoice_ && voiceUntil_.load() && (!sip_.Alive() || !VoiceAvailable())) {
+            voiceUntil_.store(0);
+            g_idle_add([](gpointer) -> gboolean {
+                if (ModemProvider) ModemProvider->Changed();
+                return G_SOURCE_REMOVE;
+            }, nullptr);
+        }
+    }
     void EmitStatus(bool registrationSignal) {
+        if (provideVoice_) voiceUntil_.store(registered_ && sip_.Alive() ? grantUntil_ : 0);
         auto ev = std::make_unique<Event>();
         ev->type = registrationSignal ? Event::Type::Registration : Event::Type::Status;
         ev->status = StatusSnapshot{registered_, local_, pcscf_, ppi_, reg_.expiry, reg_.cseq, smsc_, simOperator_};
@@ -4236,6 +4285,7 @@ std::atomic<bool> PendingStop{false};
 gboolean OnTerm(gpointer loop) {
     PendingStop.store(true);
     Log("SIGTERM — stopping engine (SA kept)");
+    ModemProvider.reset();
     if (TheEngine) TheEngine->Stop();
     g_timeout_add_seconds(2, [](gpointer l) -> gboolean {
         g_main_loop_quit(static_cast<GMainLoop*>(l)); return G_SOURCE_REMOVE; }, loop);
@@ -4300,16 +4350,31 @@ int RunDaemon(bool session, imsd::Backend& backend, bool waitReady = false) {
     if (!session) LogAudioSession();
     imsd::bus::AuthorizeCalls = !session;
 
-    Engine engine(backend);
+    const bool provideVoice = !session && EnvOr("MM_IMS_PROVIDER", "0") == "1";
+    Engine engine(backend, provideVoice);
     engine.SetLocal(local);
     engine.SetDevMode(session);
     TheEngine = &engine;
 
     MainLoop = g_main_loop_new(nullptr, FALSE);
+    if (provideVoice) {
+        ModemProvider = std::make_shared<Provider>(engine, Calls,
+            bearer ? bearer->ModemPath() : EnvOr("MM_MODEM_PATH", ""),
+            bearer ? bearer->ManagerOwner() : "", [] {
+                std::println(std::cerr, "imsd: ModemManager IMS provider unavailable");
+                BackendLoss = Loss::Provider;
+                FatalExit = true;
+                TheEngine->Stop();
+                g_main_loop_quit(MainLoop);
+            });
+    }
     guint owner = g_bus_own_name(
         session ? G_BUS_TYPE_SESSION : G_BUS_TYPE_SYSTEM, BusName,
         G_BUS_NAME_OWNER_FLAGS_NONE, OnBusAcquired,
-        [](GDBusConnection*, const gchar* name, gpointer) { Log(std::format("owning {}", name)); },
+        [](GDBusConnection* bus, const gchar* name, gpointer) {
+            Log(std::format("owning {}", name));
+            if (ModemProvider) ModemProvider->Start(bus);
+        },
         [](GDBusConnection*, const gchar* name, gpointer lp) {
             Log(std::format("lost {} — exiting", name));
             BackendLoss = Loss::Bus;
@@ -4369,6 +4434,7 @@ int RunDaemon(bool session, imsd::Backend& backend, bool waitReady = false) {
         }
         engine.Stop();
     }
+    ModemProvider.reset();
     monitor.request_stop();
     if (started) pthread_join(engineTid, nullptr);
     if (monitor.joinable()) monitor.join();
@@ -4410,6 +4476,10 @@ int main(int argc, char** argv) {
     }
     if (NativePdn && EnvOr("MT6293_RTP_POLICY", "0") != "0" && EnvOr("MT6293_RTP_POLICY", "0") != "1") {
         std::println(std::cerr, "imsd: invalid MT6293_RTP_POLICY");
+        return 2;
+    }
+    if (EnvOr("MM_IMS_PROVIDER", "0") != "0" && EnvOr("MM_IMS_PROVIDER", "0") != "1") {
+        std::println(std::cerr, "imsd: invalid MM_IMS_PROVIDER");
         return 2;
     }
     if (!imsd::PipeWireTargets::Environment().Valid()) {

@@ -60,6 +60,7 @@ See the README for backend selection and tested configurations.
 | `implementations/mtk/` | MediaTek backend, bearer policy and USIM transport. |
 | `implementations/mtk/gen93.cpp` | Optional Gen93 management transport, independent of GLib. |
 | `implementations/mtk/mt6293.hpp` | The MT6293 driver match, private endpoints and verified CCMNI layout. |
+| `implementations/mm/ims-provider.cpp` | Optional ModemManager voice provider. The daemon and the isolated bus test implement the same `VoiceControl` interface. |
 | `tests/MtkSoc/` | Offline tests of the USIM socket, GDBus bearer, Gen93 controls, IPv6 setup and rollback, RTP policy and IPsec pipe. |
 | `implementations/backend.hpp` | Daemon interface for subscriber identity, authentication, SMS settings and media setup. Keep shell commands and GDBus outside the pure core. |
 | `implementations/qcom/` | QMI card access, link defaults, media arguments and the standalone P-CSCF reader. |
@@ -1474,6 +1475,17 @@ Rules:
 - `imsd --session` and `imsd-ofonod --session` own their names on the session
   bus for development without root, polkit or a phone (§8.3).
 
+### Testing the experimental ModemManager provider
+
+Build `tests/Provider/main.cpp` with `implementations/mm/ims-provider.cpp`, `-Iimplementations`,
+`imsd-core` and `gio-2.0`. Run the resulting `test-provider` with
+`dbus-run-session -- sh -c 'IMSD_TEST_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" G_DEBUG=fatal-warnings ./test-provider'`.
+It claims ModemManager's name on the private bus and tests the actual
+provider with a fake engine, including a second caller, a queued dial,
+incoming calls, commands after registration loss and owner replacement.
+The Engine suite covers national numbers and the handling of a 380 that
+would otherwise retry the call as an emergency.
+
 ### Testing MediaTek SoC
 
 Build each `tests/MtkSoc/test-*.cpp` with assertions enabled and
@@ -1543,7 +1555,8 @@ passed them, CI never ran them, and the census kept here was dead weight
   be in gets a journal line that names it; existing lines are grepped for by
   scripts (`imsd-handover.sh` reads a pre-0.3.10 daemon's `bring-up deferred: …
   next fresh registration in N min`), so changing one is an interface change.
-- GLib only in `main.cpp`, `dialerd.cpp`, `ofonod.cpp` and `ImsdBus.cppm`.
+- GLib only in `main.cpp` and its private implementation files, `dialerd.cpp`,
+  `ofonod.cpp` and `ImsdBus.cppm`.
   `media.cpp` is std + POSIX. The partitions are std only.
 
 ## 7. How the daemon works
@@ -1601,7 +1614,8 @@ through `/etc/skel/.config/autostart/org.kde.modem.daemon.desktop`);
    reads the P-CSCF list the network put in the PDN's PCO (`imsd-pcscf`;
    skipped when `PCSCF=` is set), gives the first a host route (§7.3) and
    writes `/run/imsd.env` with `DEV=` (the connected netdev), `LOCAL=` (the
-   PDN address ModemManager assigned), `PCSCF_DISCOVERED=` (the IPv6 addresses of
+   PDN address ModemManager assigned), `MM_MODEM_PATH=` (the selected
+   modem object path with `MM_IMS_PROVIDER=1`), `PCSCF_DISCOVERED=` (the IPv6 addresses of
    that list, at most eight, comma-separated in the modem's order; IPv4 entries
    and names dropped) and `PCSCF_DISCOVERY=` (how it came to be:
    found, none, failed or skipped, §7.3) — or `IMSD_IDLE=<reason>` alone when
@@ -1982,6 +1996,7 @@ configures the muxed netdev. Idempotent; a non-zero exit fails the unit.
   and in the running ruleset only: what the script inserted is gone when
   the ruleset is next loaded from its files (§13).
 - Writes `/run/imsd.env`: `DEV=<netdev>`, `LOCAL=<PDN address>`,
+  `MM_MODEM_PATH=<modem object path>` with `MM_IMS_PROVIDER=1`,
   `PCSCF_DISCOVERED=<list>` (comma-separated in the modem's order; empty when
   nothing was discovered or `PCSCF` is set) and `PCSCF_DISCOVERY=found|none|failed|skipped`
   (how the list came to be: the PCO's answer, the reader's failure, or
@@ -2428,6 +2443,9 @@ its handoff against the connected bearer and installs only proxy host
 routes on the dedicated interface. For a link-local handoff it solicits
 the advertised IPv6 prefix first. A worker rechecks the owner, registration,
 handoff and interface while the engine runs.
+The empty Voice.Calls check applies during setup and explicit idle
+verification. An IMS call appearing in ModemManager after activation
+leaves the bearer connected.
 
 Before probing and again before and after CreateBearer, read the
 pinned modem's ListBearers and inspect the other paths. Allow up to
@@ -2452,7 +2470,7 @@ gone. Never disconnect a different bearer or issue a global disconnect.
 
 With `--wait-ready`, exit 75 requests a new discovery pass after an
 active session loses the monitored bearer or link, the pinned manager
-or the bus. Check
+or the bus. A provider export conflict alone is insufficient. Check
 registration and network holds after the engine thread joins. Explicit
 termination, refused activation and failed cleanup never request a pass.
 If the old unique owner has gone, the bus is closed or the bearer has
@@ -2549,7 +2567,7 @@ packet with single spaces between fields and no line ending or NUL.
 | `/run/imsd/registration`, `/run/imsd/holds` | imsd | Fixed registration milestones and SIP response codes, and the MT6293 recovery schedule. |
 | `/run/mt6293-ims/card` | MediaTek SoC plugin | Root-only sequenced packet socket for USIM selection and authentication. |
 | `/run/mt6293-ims/imsd.env` | MediaTek SoC plugin | Private handoff containing the interface, IPv6 address and discovered P-CSCF list. Parsed as data and checked against ModemManager. |
-| `/run/imsd.env` | `ims-pdn-up.sh` | `DEV=`, `LOCAL=` of the connected PDN, `PCSCF_DISCOVERED=` the IPv6 addresses of the PCO's P-CSCF list in the modem's order, at most eight (IPv4 entries and names are dropped; empty when the PCO gave no IPv6 P-CSCF, when discovery did not run or failed, or when `PCSCF=` is set), `PCSCF_DISCOVERY=found|none|failed|skipped` (how the list came to be: the PCO's answer, the reader's failure, or discovery not run); or `IMSD_IDLE=no-sim` / `no-ims-pdn` alone when the bring-up found nothing to do (§7.3; the daemon decides the dead end after the PDN is up itself) |
+| `/run/imsd.env` | `ims-pdn-up.sh` | `DEV=`, `LOCAL=` of the connected PDN, `MM_MODEM_PATH=` for the optional provider, `PCSCF_DISCOVERED=` the IPv6 addresses of the PCO's P-CSCF list in the modem's order, at most eight (IPv4 entries and names are dropped; empty when the PCO gave no IPv6 P-CSCF, when discovery did not run or failed, or when `PCSCF=` is set), `PCSCF_DISCOVERY=found|none|failed|skipped` (how the list came to be: the PCO's answer, the reader's failure, or discovery not run); or `IMSD_IDLE=no-sim` / `no-ims-pdn` alone when the bring-up found nothing to do (§7.3; the daemon decides the dead end after the PDN is up itself) |
 | `/run/imsd.holds` (`HOLDS_FILE`) | imsd, `imsd-handover.sh` | the network's holds, the schedule's place and the reducer's refusal count (§7.4) |
 | `/run/imsd.handover` | `imsd.post-upgrade` | the InvocationID of the daemon an upgrade replaces, written when no holds file exists (§7.5); consumed by `imsd-handover.sh` |
 | `/run/imsd-ofonod.started` | `imsd-ofono-restart-calls.sh` | marker: imsd-ofonod has started once since boot |
@@ -2560,6 +2578,11 @@ packet with single spaces between fields and no line ending or NUL.
 | `$XDG_STATE_HOME/imsd/` (else `~/.local/state/imsd/`), `$XDG_RUNTIME_DIR/imsd.holds` (else `/tmp/imsd.holds`) | imsd | the same files for a non-root (`--session`) run |
 
 ### 7.8 Journal vocabulary
+
+With `MM_IMS_PROVIDER=1`, `ModemManager IMS provider ready` confirms
+the provider owns its name. `ModemManager IMS provider unavailable`
+ends the session if export failed or either owner disappeared.
+`invalid MM_IMS_PROVIDER` means the setting was neither 0 nor 1.
 
 `invalid PipeWire node or remote name` indicates a configuration error
 in the optional audio targets or remote server name.
@@ -3367,6 +3390,32 @@ bypass of `net.catcrafts.IMS1.Voice`. Since 1.2.0 a second interface,
 `net.catcrafts.IMS1.Messaging`, lives on the same object (§8.4); this one
 is unchanged by it.
 
+#### Experimental ModemManager voice provider
+
+`MM_IMS_PROVIDER=1` adds a separate name and interface
+`org.freedesktop.ModemManager1.IMSProvider` at
+`/org/freedesktop/ModemManager1/IMSProvider` on the system bus. The
+ModemManager interface XML defines this experimental protocol. The
+provider reuses the call table and engine queue. Each method, including
+reads and calls sent to the connection's unique name, checks the sender
+against the pinned unique ModemManager name and an asynchronous
+`GetNameOwner` reply. ModemManager authorizes its own users. Losing
+either name ends the session before a replacement can reuse the path.
+
+- `GetStatus` returns the modem object path and a boolean `registered`.
+  The provider checks both the flow and the lifetime on the boot clock.
+  The engine checks the same grant again before sending an INVITE.
+- `GetCalls` returns `uni`, `number`, `direction`, `state` and `reason` for
+  each call (§7.6). Tokens are scoped to one provider owner. `Changed`
+  carries no data and tells ModemManager to read both snapshots again.
+- `Dial` returns the token before the engine runs. Until `CallAdded`,
+  the provider shows that call as dialing and allows `HangUp`. Only
+  ordinary numbers of 5 to 15 digits with optional leading `+` qualify.
+  The home domain supplies phone-context for national numbers. The
+  legacy Dutch prefix conversion and emergency fallback stay on IMS1.
+  `Accept`, `HangUp` and `SendDtmf` queue commands by token. Existing
+  calls remain controllable if the registration lapses.
+
 ### 8.2 Plasma Mobile (`imsd-dialerd`)
 
 A drop-in for plasma-dialer's `modem-daemon`, owning the same session-bus
@@ -3673,7 +3722,13 @@ only the imsd side of its bus choice.
 
 ## 12. Security considerations
 
-- imsd runs as root (xfrm, qmicli). Its attack surface on the bus is the
+- The opt-in provider (§8.1) relies on ModemManager's voice policy and
+  the system bus restricting ownership of ModemManager's name. Every
+  provider method requires the current unique owner. Do not rely on
+  destination-name policy alone. The connection also owns the public
+  IMS1 name and can be addressed directly by its unique name.
+
+- imsd runs as root (xfrm, qmicli). Its public interfaces on the bus are the
   frozen ABI (§8.1) and, since 1.2.0, the Messaging interface on the same
   object (§8.4), the writes of both polkit-gated (§7.1: the Voice and the
   Messaging action; `Delete` unlinks a record under `/var/lib/imsd/sms` as

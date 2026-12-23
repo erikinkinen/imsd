@@ -20,8 +20,8 @@ public:
     void VerifyIdle() const { bearer_.VerifyIdle(); }
     bool Interrupted(mm::Loss loss) const noexcept override { return bearer_.Interrupted(loss); }
     const std::vector<std::string>& Servers() const override { return bearer_.servers; }
-    const std::string& ModemPath() const { return bearer_.ModemPath(); }
-    const std::string& ManagerOwner() const { return bearer_.ManagerOwner(); }
+    const std::string& ModemPath() const override { return bearer_.ModemPath(); }
+    const std::string& ManagerOwner() const override { return bearer_.ManagerOwner(); }
     bool Pinned() const { return bearer_.CardPeer() != 0; }
     bool CardCurrent() const { return bearer_.CardCurrent(); }
 

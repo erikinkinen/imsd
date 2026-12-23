@@ -624,8 +624,8 @@ void RecoveryTests() {
         Bearer bearer(running, [] { return true; }, old.Runtime());
         bearer.Connect(false, false, wake.Get(), true);
         Check(bearer.Healthy() && !bearer.Interrupted(mm::Loss::None) &&
-              !bearer.Interrupted(mm::Loss::Bus),
-              "healthy owner");
+              !bearer.Interrupted(mm::Loss::Bus) && !bearer.Interrupted(mm::Loss::Provider),
+              "healthy owner or provider name collision");
         auto expected = mm::Release::Clean;
         bool cleanup = true;
         if (kind == "link") {
@@ -645,7 +645,7 @@ void RecoveryTests() {
                 expected = mm::Release::Vanished;
                 cleanup = false;
             } else Own(old, false);
-            Check(!bearer.Healthy() && bearer.Interrupted(mm::Loss::Monitor), "owner replacement");
+            Check(!bearer.Healthy() && bearer.Interrupted(mm::Loss::Provider), "owner replacement");
         } else if (kind == "bus" || kind == "stale") {
             Check(g_dbus_connection_close_sync(old.client.get(), nullptr, nullptr), "close bus");
             if (kind == "bus") std::filesystem::remove(old.files.Path("imsd.env"));
@@ -1234,6 +1234,10 @@ void Lifecycle() {
             if (kind == "success") {
                 pdn.Connect(false, false);
                 Check(pdn.Healthy() && pdn.servers.size() == 2 && pdn.local == "fe80::4", "healthy session");
+                Check(pdn.ModemPath() == Modem && pdn.ManagerOwner() == ":1.7", "provider modem binding");
+                mock.active = true;
+                Check(pdn.Healthy(), "a call after activation keeps the bearer");
+                mock.active = false;
                 Check(!std::filesystem::exists(mock.files.Path("at-bearer")), "lingering marker");
                 mock.registration = 5;
                 Check(!pdn.Healthy(), "roaming policy changed");

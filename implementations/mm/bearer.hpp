@@ -16,7 +16,7 @@ inline constexpr char Session[] = "org.freedesktop.ModemManager1.Bearer";
 // Only an interrupted, established --wait-ready session can ask the
 // service manager for a new discovery pass. Never replay a failed start.
 inline constexpr int Rediscover = 75;
-enum class Loss { None, Monitor, Bus };
+enum class Loss { None, Monitor, Provider, Bus };
 enum class Release { Clean, Vanished, Incomplete };
 
 bool MayRecover(bool waitReady, bool registered, bool held, bool stopping);

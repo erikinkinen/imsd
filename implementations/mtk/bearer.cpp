@@ -407,7 +407,12 @@ void Bearer::VerifyIdle() const {
 
 bool Bearer::Interrupted(mm::Loss loss) const noexcept {
     if (loss == mm::Loss::None || path_.empty()) return false;
-    return loss == mm::Loss::Monitor || g_dbus_connection_is_closed(bus_.get());
+    if (loss == mm::Loss::Monitor || g_dbus_connection_is_closed(bus_.get())) return true;
+    // A provider name conflict, invalid path or export error is not
+    // evidence of a changed manager. Require a positive bus reply.
+    try {
+        return loss == mm::Loss::Provider && (!HasOwner(mm::Service) || Owner() != owner_);
+    } catch (...) { return false; }
 }
 
 mm::Release Bearer::Release(bool rediscover) noexcept {

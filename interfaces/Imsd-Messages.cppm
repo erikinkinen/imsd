@@ -197,16 +197,17 @@ export namespace imsd::msg {
         return false;
     }
 
-    // Map a dialled string to a Request-URI (imscall.ruri_for): E.164/national
-    // numbers become user=phone SIP URIs at the home domain; a bare short code
-    // gets phone-context.
-    inline std::string RuriFor(std::string_view target, std::string_view domain) {
+    // The original dialers expect the Dutch trunk-prefix conversion. An
+    // external call manager owns its dial plan and emergency routing.
+    enum class DialPlan { Legacy, OrdinaryVoice };
+    inline std::string RuriFor(std::string_view target, std::string_view domain, DialPlan plan = DialPlan::Legacy) {
         std::string t;
         for (char ch : target)
             if (ch != ' ') t.push_back(ch);
         if (t.starts_with("+")) return std::format("sip:{}@{};user=phone", t, domain);
         if (t.starts_with("00")) return std::format("sip:+{}@{};user=phone", t.substr(2), domain);
-        if (t.starts_with("0") && t.size() >= 9) return std::format("sip:+31{}@{};user=phone", t.substr(1), domain);
+        if (plan == DialPlan::Legacy && t.starts_with("0") && t.size() >= 9)
+            return std::format("sip:+31{}@{};user=phone", t.substr(1), domain);
         return std::format("sip:{};phone-context={}@{};user=phone", t, domain, domain);
     }
 

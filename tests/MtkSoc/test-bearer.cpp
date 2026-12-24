@@ -124,6 +124,8 @@ struct Mock {
     std::atomic<bool> created{}, connected{}, bad{};
     std::atomic<unsigned> create{}, start{}, stop{}, remove{};
     std::atomic<bool> ownerChanged{}, foreign{}, active{}, emergency{}, nonLte{};
+    std::atomic<unsigned> allowed{14}, packet{2}, attach{};
+    std::atomic<bool> rejectAttach{}, swapOnAttach{}, releaseOnAttach{};
     std::atomic<const char*> operatorCode{"00101"};
     std::atomic<unsigned> registration{1};
     bool allowRoaming{};
@@ -203,12 +205,13 @@ struct Mock {
             if (name == mm::Modem)
                 return g_variant_new_parsed("({'Drivers': <[%s]>, 'Plugin': <%s>,"
                         "'EquipmentIdentifier': <'test'>, 'Sim': <%o>, 'UnlockRequired': <%u>,"
-                        "'State': <%i>, 'AccessTechnologies': <%u>},)",
+                        "'State': <%i>, 'AccessTechnologies': <%u>, 'CurrentModes': <(%u, uint32 0)>},)",
                         wrongDriver ? "other" : driver.load(), plugin.load(), noSim ? "/" : (swapped ? Replacement : Primary),
-                        locked ? 2u : 1u, connected ? 11 : 8, nonLte ? 1u : 16384u);
+                        locked ? 2u : 1u, connected ? 11 : 8, nonLte ? 2u : 16384u, allowed.load());
             if (name == mm::Gpp)
-                return g_variant_new_parsed("({'OperatorCode': <%s>, 'RegistrationState': <%u>},)",
-                                            operatorCode.load(), registration.load());
+                return g_variant_new_parsed("({'OperatorCode': <%s>, 'RegistrationState': <%u>,"
+                                            "'PacketServiceState': <%u>},)",
+                                            operatorCode.load(), registration.load(), packet.load());
             if (name == mm::Voice)
                 return g_variant_new_parsed("({'Calls': <%*>, 'EmergencyOnly': <%b>},)",
                         active ? g_variant_new_parsed("[objectpath '/call']") : g_variant_new_parsed("@ao []"),
@@ -219,6 +222,24 @@ struct Mock {
         if (method == "ListBearers") {
             if (++lists == blockAt) occupied = true;
             return (created || occupied) ? g_variant_new_parsed("([%o],)", Path) : g_variant_new_parsed("(@ao [],)");
+        }
+        if (method == "SetPacketServiceState") {
+            Check(path == Modem && std::string_view(g_dbus_message_get_interface(msg)) == mm::Gpp &&
+                  args && g_variant_is_of_type(args, G_VARIANT_TYPE("(u)")), "attach method");
+            unsigned state{};
+            g_variant_get(args, "(u)", &state);
+            Check(state == 2 && packet == 1 && ++attach == 1 && !create && !start, "unexpected packet request");
+            if (rejectAttach) return nullptr;
+            packet = 2;
+            if (swapOnAttach) swapped = true;
+            if (releaseOnAttach) {
+                // Queue the name transfer before the reply on the same connection.
+                // Never wait synchronously for the bus from the GDBus filter thread.
+                g_dbus_connection_call(server.get(), "org.freedesktop.DBus", "/org/freedesktop/DBus",
+                    "org.freedesktop.DBus", "ReleaseName", g_variant_new("(s)", mm::Service),
+                    nullptr, G_DBUS_CALL_FLAGS_NO_AUTO_START, 1000, nullptr, nullptr, nullptr);
+            }
+            return g_variant_new("()");
         }
         if (method == "CreateBearer") {
             mm::Value props(g_variant_get_child_value(args, 0), g_variant_unref);
@@ -261,15 +282,15 @@ struct Mock {
     }
 };
 
-void Own(Mock& mock, bool acquire) {
+void Own(Mock& mock, bool acquire, bool queue = false) {
     auto reply = mm::Value(g_dbus_connection_call_sync(mock.server.get(), "org.freedesktop.DBus",
             "/org/freedesktop/DBus", "org.freedesktop.DBus", acquire ? "RequestName" : "ReleaseName",
-            acquire ? g_variant_new("(su)", mm::Service, 4u) : g_variant_new("(s)", mm::Service),
+            acquire ? g_variant_new("(su)", mm::Service, queue ? 0u : 4u) : g_variant_new("(s)", mm::Service),
             G_VARIANT_TYPE("(u)"), G_DBUS_CALL_FLAGS_NO_AUTO_START, 1000, nullptr, nullptr), g_variant_unref);
     unsigned status{};
     Check(reply != nullptr, "name request");
     g_variant_get(reply.get(), "(u)", &status);
-    Check(status == 1, "name ownership");
+    Check(status == (queue ? 2u : 1u), "name ownership");
 }
 
 void Notify(Mock& mock, const char* iface, const char* key) {
@@ -302,7 +323,127 @@ gboolean Tick(gpointer fn) {
     return G_SOURCE_CONTINUE;
 }
 
+void AttachmentTests() {
+    auto running = [] { return false; };
+    for (std::string_view kind : {"passive", "call", "emergency", "missing", "locked", "driver",
+                                  "bearer", "modes", "unknown", "searching", "handoff"}) {
+        mm::DiscoveryWake wake;
+        Mock mock(true);
+        Own(mock, true);
+        link::Fd listener(socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0));
+        Socket(mock, listener.fd);
+        mock.nonLte = true;
+        mock.packet = kind == "unknown" ? 0u : 1u;
+        mock.active = kind == "call";
+        mock.emergency = kind == "emergency";
+        mock.noSim = kind == "missing";
+        mock.locked = kind == "locked";
+        mock.wrongDriver = kind == "driver";
+        mock.occupied = kind == "bearer";
+        if (kind == "modes") mock.allowed = 6;
+        if (kind == "searching") mock.registration = 2;
+        if (kind == "handoff") mock.files.Put("imsd.env", Info);
+        unsigned probes{};
+        Bearer bearer(running, [&] { ++probes; return true; }, mock.Runtime());
+        std::function<void()> tick = [] { mm::DiscoveryWake::Notify(); };
+        guint id = g_timeout_add(150, Tick, &tick);
+        bool stopped{};
+        try {
+            if (kind == "passive") bearer.Connect(false, false, wake.Get());
+            else bearer.Connect(false, false, wake.Get(), true);
+        } catch (const mm::DiscoveryStopped&) { stopped = true; }
+        g_source_remove(id);
+        Check(stopped && mock.reads && !mock.attach && !probes && !mock.create && !mock.bad, "unsafe attachment");
+        Own(mock, false);
+    }
+    std::puts("PASS passive discovery and ten ineligible detached candidates make no packet request");
+    for (std::string_view kind : {"attached", "lte", "gsm"}) {
+        mm::DiscoveryWake wake;
+        Mock mock(true);
+        Own(mock, true);
+        link::Fd listener(socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0));
+        Socket(mock, listener.fd);
+        // Change just one property to make the detached candidate eligible.
+        if (kind == "lte") mock.packet = 0;
+        if (kind == "gsm") {
+            mock.nonLte = true;
+            mock.packet = 1;
+            mock.allowed = 6;
+        }
+        unsigned probes{}, step{};
+        Bearer bearer(running, [&] {
+            Check(!mock.attach && !mock.created && mock.allowed == 14, "late or ineligible probe");
+            ++probes;
+            return true;
+        }, mock.Runtime());
+        std::function<void()> tick = [&] {
+            Check(probes == mock.attach && !mock.create, "early IMS bearer");
+            switch (++step) {
+                case 1:
+                    Check(!mock.attach && kind != "attached", "unnecessary attach");
+                    if (kind == "lte") {
+                        mock.packet = 1;
+                        Notify(mock, mm::Gpp, "PacketServiceState");
+                    } else {
+                        mock.allowed = 14;
+                        Notify(mock, mm::Modem, "CurrentModes");
+                    }
+                    break;
+                case 2:
+                    Check(kind == "gsm" && mock.attach == 1 && mock.packet == 2, "missed packet attachment");
+                    for (int i = 0; i < 10; ++i) Notify(mock, mm::Gpp, "PacketServiceState");
+                    break;
+                case 3:
+                    mock.nonLte = false;
+                    Notify(mock, mm::Modem, "AccessTechnologies");
+                    break;
+                default: throw std::logic_error("packet discovery stalled");
+            }
+        };
+        guint id = g_timeout_add(300, Tick, &tick);
+        bearer.Connect(false, false, wake.Get(), true);
+        g_source_remove(id);
+        Check(step == (kind == "gsm" ? 3u : kind == "lte" ? 1u : 0u) &&
+              mock.attach == unsigned(kind != "attached") && probes == 1 && mock.create == 1 &&
+              mock.start == 1 && bearer.Healthy() && bearer.Close() && mock.remove == 1 &&
+              mock.packet == 2 && !mock.bad, "attach then activate");
+        Own(mock, false);
+    }
+    std::puts("PASS attached LTE, detached LTE and GSM, packet and mode wakeups, single attach before IMS");
+    for (std::string_view kind : {"unsupported", "reject", "owner", "sim"}) {
+        mm::DiscoveryWake wake;
+        Mock mock(true), next(true);
+        Own(mock, true);
+        if (kind == "owner") Own(next, true, true);
+        link::Fd listener(socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0));
+        Socket(mock, listener.fd);
+        mock.packet = 1;
+        mock.rejectAttach = kind == "reject";
+        mock.swapOnAttach = kind == "sim";
+        mock.releaseOnAttach = kind == "owner";
+        unsigned probes{}, step{};
+        Bearer bearer(running, [&] { ++probes; return kind != "unsupported"; }, mock.Runtime());
+        std::function<void()> tick = [&] {
+            if (++step == 1) {
+                for (int i = 0; i < 10; ++i) Notify(mock, mm::Gpp, "PacketServiceState");
+            } else mm::DiscoveryWake::Notify();
+        };
+        guint id = g_timeout_add(250, Tick, &tick);
+        bool stopped{}, refused{};
+        try { bearer.Connect(false, false, wake.Get(), true); }
+        catch (const mm::DiscoveryStopped&) { stopped = true; }
+        catch (const std::runtime_error&) { refused = true; }
+        g_source_remove(id);
+        Check(mock.attach == unsigned(kind != "unsupported") && probes == 1 &&
+              !mock.create && !next.create && !next.attach &&
+              !mock.bad && !next.bad && (stopped || (kind != "reject" && refused)), "stale packet request");
+        Own(kind == "owner" ? next : mock, false);
+    }
+    std::puts("PASS unsupported USIM prevents attachment, rejection stays idle, changed owner or SIM prevents activation");
+}
+
 void DiscoveryTests() {
+    AttachmentTests();
     mm::DiscoveryWake wake;
     auto running = [] { return stopping.load(); };
     {

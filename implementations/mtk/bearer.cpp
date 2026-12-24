@@ -76,20 +76,34 @@ std::string ReadHandoff(const std::string& path) {
     return std::string(data, static_cast<std::size_t>(size));
 }
 
-mm::Value Bearer::RegisteredLTE(int state) const {
+mm::Value Bearer::Registered(int state, bool* needsAttach) const {
     mm::Check(!stopping_() && Owner() == owner_);
     auto modem = Properties(modem_, mm::Modem);
     CheckPlatform(modem);
     if (!sim_.empty()) mm::Check(UnlockedSim(modem) == sim_);
     auto reg = Properties(modem_, mm::Gpp);
     mm::Check(g_variant_get_int32(mm::Field(modem, "State", "i").get()) == state &&
-              mm::Number(modem, "AccessTechnologies") == (1u << 14) &&
               mm::RegisteredNetwork(reg) == network_);
+    auto access = mm::Number(modem, "AccessTechnologies");
+    if (autoAttach_) {
+        auto modes = mm::Field(modem, "CurrentModes", "(uu)");
+        guint32 allowed;
+        g_variant_get_child(modes.get(), 0, "u", &allowed);
+        mm::Check(allowed & (1u << 3)); // MM_MODEM_MODE_4G
+        auto packet = mm::Number(reg, "PacketServiceState");
+        if (needsAttach && packet == 1) { // detached, possibly still on GSM
+            mm::Check(access != 0);
+            *needsAttach = true;
+            return modem;
+        }
+        mm::Check(packet == 2); // attached
+    }
+    mm::Check(access == (1u << 14)); // MM_MODEM_ACCESS_TECHNOLOGY_LTE
     return modem;
 }
 
-mm::Value Bearer::Idle() const {
-    auto props = RegisteredLTE(8); // registered
+mm::Value Bearer::Idle(bool* needsAttach) const {
+    auto props = Registered(8, needsAttach); // registered
     auto voice = Properties(modem_, mm::Voice);
     mm::Check(!mm::Flag(voice, "EmergencyOnly") && !g_variant_n_children(mm::Field(voice, "Calls", "ao").get()));
     auto list = Call(modem_.c_str(), mm::Modem, "ListBearers", nullptr, "(ao)");
@@ -104,32 +118,57 @@ mm::Value Bearer::Idle() const {
     return props;
 }
 
+void Bearer::Attach() const {
+    std::println(std::cerr, "imsd: requesting MT6293 packet attachment");
+    try {
+        Call(modem_.c_str(), mm::Gpp, "SetPacketServiceState", g_variant_new("(u)", 2u), "()", 65);
+    } catch (const std::runtime_error&) {
+        std::println(std::cerr, "imsd: MT6293 packet attachment unconfirmed");
+    }
+    if (stopping_()) throw mm::DiscoveryStopped{};
+    mm::Check(Owner() == owner_ && UnlockedSim(Properties(modem_, mm::Modem)) == sim_ &&
+              Owner() == owner_);
+}
+
 void Bearer::Discover(int waitFd) {
     mm::Discovery changes(bus_.get(), files_.handoff, Platform::CardSocket, waitFd);
+    std::tuple<std::string, std::string, std::string> attempted;
     unsigned refused{};
     for (;;) {
         if (stopping_()) throw mm::DiscoveryStopped{};
         peer_ = 0;
         sim_.clear();
+        bool attach = false;
         if (changes.CardReady()) {
             try {
                 SelectModem();
-                sim_ = UnlockedSim(Idle());
+                sim_ = UnlockedSim(Idle(&attach));
                 auto pid = Credential("GetConnectionUnixProcessID");
-                Idle();
-                mm::Check(pid && changes.CardReady() && Owner() == owner_ && !stopping_());
+                bool confirm = false;
+                Idle(&confirm);
+                mm::Check(pid && attach == confirm && changes.CardReady() && Owner() == owner_ && !stopping_());
                 peer_ = pid;
             } catch (const std::runtime_error&) {
                 // A missing service, interface, SIM or operator can
                 // become available independently during cold boot.
             }
         }
-        if (peer_) {
+        if (peer_ && attempted == std::tie(owner_, modem_, sim_)) {
+            // This modem already answered the USIM probe. A successful
+            // packet request alone does not establish LTE registration.
+            if (!attach) return;
+        } else if (peer_) {
             try {
                 mm::Check(probeCard_());
-                Idle();
+                bool stillDetached = false;
+                Idle(&stillDetached);
                 mm::Check(Owner() == owner_ && !stopping_());
-                return;
+                if (!stillDetached) return;
+                mm::Check(attach && changes.CardReady());
+                attempted = std::tie(owner_, modem_, sim_);
+                Attach();
+                // ModemManager may have published LTE during the call.
+                continue;
             } catch (const mm::CardPeerMissing& missing) {
                 // listen() has no inotify event after bind and chmod.
                 // Retry only that pre-send race, then await a real change.
@@ -145,7 +184,7 @@ void Bearer::Discover(int waitFd) {
 }
 
 Handoff Bearer::CurrentHandoff() const {
-    RegisteredLTE(11); // connected
+    Registered(11); // connected
     auto props = Properties(path_, mm::Session);
     auto data = ParseHandoff(ReadHandoff(files_.handoff), props, network_.roaming);
     mm::Check(!stopping_() && Owner() == owner_);
@@ -154,7 +193,7 @@ Handoff Bearer::CurrentHandoff() const {
 
 void Bearer::Activate(bool gen) {
     auto connect = [&] {
-        if (peer_) RegisteredLTE(8);
+        if (peer_) Registered(8);
         mm::Check(!stopping_() && Owner() == owner_);
         Call(path_.c_str(), mm::Session, "Connect", nullptr, "()", 190);
         mm::Check(!stopping_() && Owner() == owner_);
@@ -191,7 +230,7 @@ bool Bearer::CardCurrent() const {
 
 mm::Subscriber Bearer::Subscriber() const {
     mm::Check(peer_ && !path_.empty());
-    auto modem = RegisteredLTE(11);
+    auto modem = Registered(11);
     auto sim = Properties(sim_, mm::Sim);
     mm::Subscriber info{mm::Text(sim, "Imsi"), mm::Text(sim, "OperatorIdentifier"), {}};
     mm::Check(mm::Flag(sim, "Active") && mm::Digits(info.imsi) && mm::Digits(info.operatorId) &&
@@ -202,8 +241,9 @@ mm::Subscriber Bearer::Subscriber() const {
     return info;
 }
 
-void Bearer::Connect(bool gen, bool transportOnly, int waitFd) {
-    mm::Check(!bus_ && !stopping_());
+void Bearer::Connect(bool gen, bool transportOnly, int waitFd, bool autoAttach) {
+    mm::Check(!bus_ && !stopping_() && (!autoAttach || waitFd >= 0));
+    autoAttach_ = autoAttach;
     OpenBus(files_.connection);
     auto card = [&] { Idle(); mm::Check(probeCard_()); Idle(); };
     if (waitFd >= 0) {

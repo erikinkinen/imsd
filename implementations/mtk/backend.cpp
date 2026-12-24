@@ -27,12 +27,12 @@ Session::Session(std::function<bool()> stopping)
         return ok;
     }) {}
 
-void Session::Start(bool gen93, bool transportOnly, int waitFd) {
+void Session::Start(bool gen93, bool transportOnly, int waitFd, bool autoAttach) {
     struct stat st{};
     if (runtime_.fd < 0 || fstat(runtime_.fd, &st) || st.st_uid != 0 ||
         (st.st_mode & 07777) != 0700 || flock(runtime_.fd, LOCK_EX | LOCK_NB))
         throw std::runtime_error("private IMS runtime directory unavailable");
-    bearer_.Connect(gen93, transportOnly, waitFd);
+    bearer_.Connect(gen93, transportOnly, waitFd, autoAttach);
     if (transportOnly) return;
     if (stopping_() || !bearer_.Healthy()) throw std::runtime_error("IMS bearer unavailable");
     local = network.Configure(bearer_.local, bearer_.servers, stopping_);

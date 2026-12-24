@@ -4375,10 +4375,15 @@ int main(int argc, char** argv) {
     const bool check = mode == "--check-bearer";
     const bool gen93 = mode == "--gen93";
     const bool waitReady = mode == "--wait-ready";
+    const auto autoAttach = EnvOr("MT6293_AUTO_ATTACH", "0");
     const bool probe = mode == "--check-usim";
     if (argc > 2 || (!NativePdn && backend != "qmi") ||
         (argc == 2 && !(probe || (NativePdn ? transport || check || gen93 || waitReady : session)))) {
         std::println(std::cerr, "imsd: invalid backend or option");
+        return 2;
+    }
+    if (NativePdn && autoAttach != "0" && (autoAttach != "1" || !waitReady)) {
+        std::println(std::cerr, "imsd: MT6293_AUTO_ATTACH requires 0 or --wait-ready with 1");
         return 2;
     }
     if (NativePdn && EnvOr("MT6293_RTP_POLICY", "0") != "0" && EnvOr("MT6293_RTP_POLICY", "0") != "1") {
@@ -4414,7 +4419,7 @@ int main(int argc, char** argv) {
         if (waitReady) {
             imsd::mm::DiscoveryWake wake;
             std::println(std::cerr, "imsd: waiting for MT6293 IMS prerequisites");
-            pdn.Start(false, false, wake.Get());
+            pdn.Start(false, false, wake.Get(), autoAttach == "1");
         } else pdn.Start(gen93 || transport, transport);
         if (!transport) std::println(std::cerr, "imsd: MT6293 IMS bearer ready");
         int rc = (check || transport) ? 0 : RunDaemon(false, pdn);

@@ -13,7 +13,7 @@ namespace imsd::mtk_soc {
 class Session final : public imsd::Backend, public ManagedBearer {
 public:
     explicit Session(std::function<bool()> stopping);
-    void Start(bool gen93, bool transportOnly, int waitFd = -1);
+    void Start(bool gen93, bool transportOnly, int waitFd = -1, bool autoAttach = false);
     bool Healthy() const override;
     bool Maintain(std::stop_token stop, const std::function<bool()>& onLink) override;
     bool Close() noexcept;

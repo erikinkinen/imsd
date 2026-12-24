@@ -1499,6 +1499,9 @@ that socket directly. The tests cover owner replacement, interface
 arrival, operator, SIM, registration, call and bearer changes, a late
 runtime directory, queued file events, delayed listen, card permissions,
 peer identity, rejection and SIGTERM. Run the default bearer tests separately.
+The same private bus tests cover opt-in packet attachment, missing or
+unsupported SIMs, rejected requests, LTE mode selection, property bursts
+and changes of owner or SIM while a request is outstanding.
 
 The following modes access hardware. As root, `imsd --check-usim` probes
 the plugin without sending an AKA challenge. The other modes require the
@@ -2412,6 +2415,14 @@ the advertised IPv6 prefix first. A worker rechecks the owner, registration,
 handoff and interface while the engine runs.
 
 With `--wait-ready`, the daemon holds the runtime lock while waiting.
+With `MT6293_AUTO_ATTACH=1`, a registered, detached modem that allows
+LTE may pass the initial idle checks before LTE registration. The card
+probe still precedes the modem-wide SetPacketServiceState request.
+The daemon rechecks the owner and unlocked SIM on return and re-reads
+the idle state. Duplicate notifications for that candidate cause no
+further packet requests, including after an ambiguous reply. The
+bearer requires attached LTE through creation and health checks.
+Packet attachment is shared. Never detach other users during cleanup.
 It watches the manager name, modem interfaces, selected property changes
 and the card directory. A short one-shot timer coalesces notifications.
 Discovery repeats read-only checks if readiness changes before the probe.
@@ -2508,6 +2519,9 @@ in the optional audio targets or remote server name.
 
 `waiting for MT6293 IMS prerequisites` identifies the optional discovery
 phase before bearer creation. It reveals no SIM or operator information.
+`requesting MT6293 packet attachment` identifies an opt-in request.
+`MT6293 packet attachment unconfirmed` means a failed or missing reply.
+The daemon waits for observed attachment and LTE registration.
 MT6293 suppresses the detailed logs below. Look for `MT6293 IMS bearer ready`,
 `IMS registration active` or `inactive`, and `MT6293 IMS bearer released`.
 `MT6293 IMS prefix renewed` confirms the address update.

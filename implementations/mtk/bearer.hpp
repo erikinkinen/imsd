@@ -30,15 +30,18 @@ std::string ReadHandoff(const std::string& path);
 class Bearer : private mm::Client {
     std::string path_, sim_;
     unsigned peer_{};
+    bool autoAttach_{};
     std::function<bool()> stopping_, probeCard_;
     Runtime files_;
 
-    mm::Value RegisteredLTE(int state) const;
+    mm::Value Registered(int state, bool* needsAttach = nullptr) const;
 
-    mm::Value Idle() const;
+    mm::Value Idle(bool* needsAttach = nullptr) const;
 
-    // Only read-only checks may be repeated. Even the final idle check
-    // can race bearer creation or an owner change before the card probe.
+    // Packet attachment is modem-wide. Never detach on teardown, change
+    // the initial APN or replay an ambiguous request on a property burst.
+    void Attach() const;
+
     void Discover(int waitFd);
 
     Handoff CurrentHandoff() const;
@@ -67,7 +70,7 @@ public:
 
     mm::Subscriber Subscriber() const;
 
-    void Connect(bool gen, bool transportOnly, int waitFd = -1);
+    void Connect(bool gen, bool transportOnly, int waitFd = -1, bool autoAttach = false);
 
     bool Healthy() const;
 

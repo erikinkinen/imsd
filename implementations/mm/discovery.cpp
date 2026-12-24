@@ -62,7 +62,8 @@ void Discovery::Signal(GDBusConnection*, const char*, const char*, const char*,
     Value updates(g_variant_get_child_value(body, 1), g_variant_unref);
     Value invalid(g_variant_get_child_value(body, 2), g_variant_unref);
     for (auto key : {"State", "AccessTechnologies", "Sim", "UnlockRequired", "Drivers", "Plugin",
-                     "OperatorCode", "RegistrationState", "Calls", "EmergencyOnly", "Bearers"}) {
+                     "OperatorCode", "RegistrationState", "Calls", "EmergencyOnly", "Bearers",
+                     "CurrentModes", "PacketServiceState"}) {
         Value value(g_variant_lookup_value(updates.get(), key, nullptr), g_variant_unref);
         if (value) return self.Changed();
         GVariantIter iter;

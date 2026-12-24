@@ -19,5 +19,7 @@ inline constexpr char ImsDevice[] = "ccmni-ims0";
 inline constexpr unsigned ProxyCount = 2;
 inline constexpr char Mapping[] = "ccmni_id";
 inline constexpr unsigned MappingCount = 21;
+inline constexpr char DataDevice[] = "ccmni0";
+inline constexpr bool DataCid(int id) { return id >= 0 && id <= 10; }
 
 } // namespace imsd::mtk_soc::mt6293

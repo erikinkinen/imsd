@@ -53,10 +53,41 @@ std::string Set(std::string s, std::string_view from, std::string_view to) {
 GVariant* BearerProperties(bool connected, const char* local = "fe80::4", unsigned method = 3,
                            unsigned prefix = 64, bool roaming = false) {
     return g_variant_new_parsed(
-        "{'Connected': <%b>, 'Interface': <'ccmni-ims0'>,"
+        "{'Connected': <%b>, 'Interface': <%s>,"
         " 'Properties': <{'apn-type': <uint32 4>, 'apn': <'ims'>, 'ip-type': <uint32 4>, 'allow-roaming': <%b>}>,"
         " 'Ip6Config': <{'method': <%u>, 'prefix': <%u>, 'address': <%s>}>}",
-        connected, roaming, method, prefix, local);
+        connected, connected ? "ccmni-ims0" : "", roaming, method, prefix, local);
+}
+
+enum class Data {
+    Missing, Idle, Active, Untyped, Shared, Mms, Reserved, Unknown, WrongFamily,
+    WrongPort, Suspended, BadAddress, StalePort, StaleAddress, BadType
+};
+
+bool Online(Data data) {
+    return data != Data::Missing && data != Data::Idle && data != Data::StalePort && data != Data::StaleAddress;
+}
+
+GVariant* InternetProperties(Data data) {
+    bool up = Online(data);
+    auto apn = data == Data::Reserved ? "ImS.mnc001.mcc001.gprs" : "test.data";
+    unsigned type = data == Data::Mms ? 8u : data == Data::Shared ? 10u : data == Data::Unknown ? 32u : 2u;
+    auto props = data == Data::Untyped ?
+        g_variant_new_parsed("{'apn': <'test'>, 'profile-id': <int32 -1>}") :
+        g_variant_new_parsed("{'apn': <%s>, 'profile-id': <int32 -1>, 'apn-type': <%*>, 'ip-type': <%u>}",
+            apn, data == Data::BadType ? g_variant_new_string("default") : g_variant_new_uint32(type),
+            data == Data::WrongFamily ? 2u : 1u);
+    auto ip = up ? g_variant_new_parsed("{'method': <uint32 2>, 'prefix': <uint32 32>, 'address': <%s>}",
+                                   data == Data::BadAddress ? "0.0.0.0" : "192.0.2.3") :
+               data == Data::StaleAddress ?
+                   g_variant_new_parsed("{'method': <uint32 0>, 'address': <'192.0.2.3'>}") :
+                   g_variant_new_parsed("{'method': <uint32 0>}");
+    return g_variant_new_parsed(
+        "{'Connected': <%b>, 'Interface': <%s>, 'Properties': <%*>, 'BearerType': <uint32 1>,"
+        " 'ProfileId': <%i>, 'Suspended': <%b>, 'Multiplexed': <false>, 'DisconnectRequest': <false>,"
+        " 'Ip4Config': <%*>, 'Ip6Config': <{'method': <uint32 0>}>}",
+        up, data == Data::WrongPort ? "ccmni-ims0" : up || data == Data::StalePort ? "ccmni0" : "",
+        props, up ? 0 : -1, data == Data::Suspended, ip);
 }
 
 void HandoffTests() {
@@ -101,6 +132,8 @@ Connection EndPoint(int fd) {
 }
 
 constexpr char Path[] = "/org/freedesktop/ModemManager1/Bearer/7";
+constexpr char Internet[] = "/org/freedesktop/ModemManager1/Bearer/3";
+constexpr char Other[] = "/org/freedesktop/ModemManager1/Bearer/8";
 constexpr char Modem[] = "/org/freedesktop/ModemManager1/Modem/1";
 constexpr char Primary[] = "/org/freedesktop/ModemManager1/SIM/0";
 constexpr char Replacement[] = "/org/freedesktop/ModemManager1/SIM/1";
@@ -135,6 +168,8 @@ struct Mock {
     std::atomic<bool> missing{}, noSim{}, locked{}, occupied{}, wrongDriver{};
     std::atomic<bool> swapped{}, swapOnCreate{}, lockOnCreate{}, swapOnRead{};
     std::atomic<unsigned> simReads{};
+    std::atomic<Data> data{Data::Missing}, other{Data::Missing};
+    std::atomic<bool> duplicate{}, alias{}, replace{}, leak{}, race{}, inconsistent{};
 
     explicit Mock(bool bus = false) {
         if (bus) {
@@ -201,13 +236,20 @@ struct Mock {
                 return g_variant_new_parsed("({'Imsi': <%s>, 'OperatorIdentifier': <'00101'>, 'Active': <true>},)",
                                             std::string(15, '0').c_str());
             }
+            if (name == mm::Session && (path == Internet || path == Other)) {
+                auto role = path == Internet ? data.load() : other.load();
+                Check(role != Data::Missing, "missing peer");
+                return g_variant_new("(@a{sv})", InternetProperties(role));
+            }
             Check(path == (name == mm::Session ? Path : Modem), "wrong properties object");
-            if (name == mm::Modem)
+            if (name == mm::Modem) {
+                bool online = connected || Online(data) || Online(other);
                 return g_variant_new_parsed("({'Drivers': <[%s]>, 'Plugin': <%s>,"
                         "'EquipmentIdentifier': <'test'>, 'Sim': <%o>, 'UnlockRequired': <%u>,"
                         "'State': <%i>, 'AccessTechnologies': <%u>, 'CurrentModes': <(%u, uint32 0)>},)",
                         wrongDriver ? "other" : driver.load(), plugin.load(), noSim ? "/" : (swapped ? Replacement : Primary),
-                        locked ? 2u : 1u, connected ? 11 : 8, nonLte ? 2u : 16384u, allowed.load());
+                        locked ? 2u : 1u, online != inconsistent ? 11 : 8, nonLte ? 2u : 16384u, allowed.load());
+            }
             if (name == mm::Gpp)
                 return g_variant_new_parsed("({'OperatorCode': <%s>, 'RegistrationState': <%u>,"
                                             "'PacketServiceState': <%u>},)",
@@ -216,12 +258,20 @@ struct Mock {
                 return g_variant_new_parsed("({'Calls': <%*>, 'EmergencyOnly': <%b>},)",
                         active ? g_variant_new_parsed("[objectpath '/call']") : g_variant_new_parsed("@ao []"),
                         int(emergency));
+            if (name == mm::Session && replace)
+                return g_variant_new("(@a{sv})", InternetProperties(Data::Active));
             if (name == mm::Session)
                 return g_variant_new("(@a{sv})", BearerProperties(connected, "fe80::4", 3, 64, allowRoaming));
         }
         if (method == "ListBearers") {
             if (++lists == blockAt) occupied = true;
-            return (created || occupied) ? g_variant_new_parsed("([%o],)", Path) : g_variant_new_parsed("(@ao [],)");
+            GVariantBuilder list;
+            g_variant_builder_init(&list, G_VARIANT_TYPE("ao"));
+            if (data != Data::Missing) g_variant_builder_add(&list, "o", Internet);
+            if (created || occupied) g_variant_builder_add(&list, "o", Path);
+            if (other != Data::Missing) g_variant_builder_add(&list, "o", Other);
+            if (duplicate) g_variant_builder_add(&list, "o", Internet);
+            return g_variant_new("(ao)", &list);
         }
         if (method == "SetPacketServiceState") {
             Check(path == Modem && std::string_view(g_dbus_message_get_interface(msg)) == mm::Gpp &&
@@ -249,8 +299,10 @@ struct Mock {
                   mm::Number(props, "apn-type") == 4 && mm::Number(props, "ip-type") == 4, "profile");
             if (lockOnCreate) locked = true;
             if (swapOnCreate) swapped = true;
-            created = true;
             ++create;
+            if (alias) return g_variant_new("(o)", Internet);
+            if (race) other = Data::Mms;
+            created = true;
             return g_variant_new("(o)", Path);
         }
         if (method == "Connect") {
@@ -274,7 +326,7 @@ struct Mock {
             const char* obj;
             g_variant_get(args, "(&o)", &obj);
             Check(created && !connected && path == Modem && std::string_view(obj) == Path, "delete");
-            created = false;
+            created = leak.load();
             ++remove;
             return g_variant_new("()");
         }
@@ -293,11 +345,11 @@ void Own(Mock& mock, bool acquire, bool queue = false) {
     Check(status == (queue ? 2u : 1u), "name ownership");
 }
 
-void Notify(Mock& mock, const char* iface, const char* key) {
+void Notify(Mock& mock, const char* iface, const char* key, const char* path = Modem) {
     auto changed = std::string_view(key) == "UnlockRequired" ?
         g_variant_new_parsed("(%s, {%s: <uint32 1>}, @as [])", iface, key) :
         g_variant_new_parsed("(%s, @a{sv} {}, [%s])", iface, key);
-    Check(g_dbus_connection_emit_signal(mock.server.get(), nullptr, Modem, "org.freedesktop.DBus.Properties",
+    Check(g_dbus_connection_emit_signal(mock.server.get(), nullptr, path, "org.freedesktop.DBus.Properties",
                                        "PropertiesChanged", changed, nullptr), "property");
 }
 
@@ -442,8 +494,52 @@ void AttachmentTests() {
     std::puts("PASS unsupported USIM prevents attachment, rejection stays idle, changed owner or SIM prevents activation");
 }
 
+void PeerDiscovery() {
+    for (std::string_view kind : {"idle", "active", "late", "detached"}) {
+        mm::DiscoveryWake wake;
+        Mock mock(true);
+        Own(mock, true);
+        link::Fd listener(socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0));
+        Socket(mock, listener.fd);
+        mock.data = kind == "idle" ? Data::Idle : kind == "late" ? Data::Suspended : Data::Active;
+        if (kind == "idle" || kind == "detached") mock.packet = 1;
+        unsigned probes{}, step{};
+        Bearer bearer([] { return false; }, [&] {
+            Check(mock.data != Data::Suspended && kind != "detached", "probed with unsafe peer");
+            ++probes;
+            return true;
+        }, mock.Runtime());
+        std::function<void()> tick = [&] {
+            Check(!mock.create && !mock.attach && !probes && ++step == 1, "unexpected peer wait");
+            if (kind == "detached") mm::DiscoveryWake::Notify();
+            else {
+                Check(kind == "late", "valid peer rejected");
+                mock.data = Data::Active;
+                Notify(mock, mm::Session, "Suspended", Internet);
+            }
+        };
+        guint id = g_timeout_add(400, Tick, &tick);
+        bool stopped{};
+        try { bearer.Connect(false, false, wake.Get(), true); }
+        catch (const mm::DiscoveryStopped&) { stopped = true; }
+        g_source_remove(id);
+        if (kind == "detached") {
+            Check(stopped && !mock.attach && !probes && !mock.create, "active peer triggered attachment");
+        } else {
+            Check(!stopped && probes == 1 && mock.attach == unsigned(kind == "idle") &&
+                  mock.create == 1 && mock.start == 1 && bearer.Healthy() && bearer.Close() &&
+                  mock.stop == 1 && mock.remove == 1 && mock.packet == 2, "peer discovery");
+            bearer.VerifyIdle();
+        }
+        Check(!mock.bad && mock.data == (kind == "idle" ? Data::Idle : Data::Active), "peer mutation");
+        Own(mock, false);
+    }
+    std::puts("PASS discovery with Internet, bearer-only wakeup and packet attachment only with idle data");
+}
+
 void DiscoveryTests() {
     AttachmentTests();
+    PeerDiscovery();
     mm::DiscoveryWake wake;
     auto running = [] { return stopping.load(); };
     {
@@ -946,6 +1042,76 @@ void Lifecycle() {
     }
 }
 
+void Coexistence() {
+    auto running = [] { return false; };
+    for (auto role : {Data::Missing, Data::Idle, Data::Active, Data::Untyped, Data::Shared}) {
+        Mock mock;
+        mock.data = role;
+        mock.other = Data::Idle;
+        unsigned probes{};
+        Bearer bearer(running, [&] { ++probes; return true; }, mock.Runtime());
+        bearer.Connect(false, false);
+        Check(probes == 1 && mock.create == 1 && mock.start == 1 && bearer.Healthy(), "coexistence");
+        mock.data = Data::Active;
+        Check(bearer.Healthy(), "late data");
+        mock.data = Data::Idle;
+        Check(bearer.Healthy(), "data disconnected");
+        mock.data = Data::Missing;
+        Check(bearer.Healthy(), "data deleted");
+        mock.data = role;
+        Check(bearer.Close() && mock.remove == 1 && mock.stop == 1 && mock.data == role &&
+              mock.other == Data::Idle && !mock.bad, "peer cleanup");
+        bearer.VerifyIdle();
+    }
+    std::puts("PASS data and IMS in either order, CID zero, dormant objects and independent release");
+    for (auto role : {Data::Mms, Data::Reserved, Data::Unknown, Data::WrongFamily, Data::WrongPort,
+                      Data::Suspended, Data::BadAddress, Data::StalePort, Data::StaleAddress, Data::BadType}) {
+        Mock mock;
+        mock.data = role;
+        unsigned probes{};
+        Bearer bearer(running, [&] { ++probes; return true; }, mock.Runtime());
+        Refused([&] { bearer.Connect(false, false); });
+        Check(!probes && !mock.create && !mock.start && !mock.remove && !mock.stop && !mock.bad, "unsafe peer");
+    }
+    for (std::string_view kind : {"duplicate", "two", "offline", "unexplained", "probe", "alias",
+                                  "create", "rejected", "malformed"}) {
+        Mock mock;
+        mock.data = kind == "unexplained" ? Data::Idle : Data::Active;
+        if (kind == "two") mock.other = Data::Active;
+        mock.duplicate = kind == "duplicate";
+        mock.inconsistent = kind == "offline" || kind == "unexplained";
+        mock.alias = kind == "alias";
+        mock.race = kind == "create";
+        mock.refuse = kind == "rejected";
+        mock.malformed = kind == "malformed";
+        unsigned probes{};
+        Bearer bearer(running, [&] {
+            ++probes;
+            if (kind == "probe") mock.other = Data::Mms;
+            return true;
+        }, mock.Runtime());
+        Refused([&] { bearer.Connect(false, false); });
+        bool activation = kind == "rejected" || kind == "malformed";
+        bool created = activation || kind == "create";
+        bool request = created || kind == "alias";
+        Check(probes == unsigned(request || kind == "probe") && mock.create == unsigned(request) &&
+              mock.start == unsigned(activation) && mock.remove == unsigned(created) &&
+              mock.stop == unsigned(kind == "malformed") && !mock.connected && !mock.created &&
+              !mock.bad && !std::filesystem::exists(mock.files.Path("at-bearer")), "peer race rollback");
+    }
+    for (bool replace : {false, true}) {
+        Mock mock;
+        mock.data = Data::Active;
+        Bearer bearer(running, [] { return true; }, mock.Runtime());
+        bearer.Connect(false, false);
+        mock.replace = replace;
+        mock.leak = !replace;
+        Check(!bearer.Close() && mock.remove == unsigned(!replace) && mock.stop == unsigned(!replace) &&
+              mock.data == Data::Active && !mock.bad, "wrong or incomplete cleanup");
+    }
+    std::puts("PASS unknown, duplicate and inconsistent peers, stale paths, activation rollback and release checks");
+}
+
 void MonitorIdentity() {
     using namespace std::chrono_literals;
     for (std::string_view failure : {"none", "owner", "operator", "registration", "disconnected",
@@ -1008,6 +1174,7 @@ int main() {
     Platforms();
     Registration();
     Lifecycle();
+    Coexistence();
     MonitorIdentity();
     std::puts("PASS MT6293 handoff, Gen93 controls, isolated GDBus lifecycle and renewal ownership");
 }

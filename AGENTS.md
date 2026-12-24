@@ -2414,9 +2414,28 @@ routes on the dedicated interface. For a link-local handoff it solicits
 the advertised IPv6 prefix first. A worker rechecks the owner, registration,
 handoff and interface while the engine runs.
 
+Before probing and again before and after CreateBearer, read the
+pinned modem's ListBearers and inspect the other paths. Allow up to
+16 Internet objects, with at most one connected. A registered modem
+(state 8) has none connected. A connected modem (state 11) must have
+one on `ccmni0` with a static IPv4 /32 and an assigned CID, including
+CID zero. A disconnected profile has no interface or CID. The profile
+must match the plugin's unauthenticated Internet role, which permits
+an omitted APN type, DEFAULT or DEFAULT with MMS. Reject duplicate
+paths, unknown roles and any other IMS object. Discovery also watches
+bearer property changes so a transient data state can clear on its own.
+
+CreateBearer must return a fresh path with the requested IMS profile.
+The running session checks that path and the private handoff. Changes
+to the independently managed Internet connection do not force IMS
+re-registration. During rollback or shutdown, verify the IMS profile
+again before Disconnect and DeleteBearer, then check that the path is
+gone. Never disconnect a different bearer or issue a global disconnect.
+
 With `--wait-ready`, the daemon holds the runtime lock while waiting.
-With `MT6293_AUTO_ATTACH=1`, a registered, detached modem that allows
-LTE may pass the initial idle checks before LTE registration. The card
+With `MT6293_AUTO_ATTACH=1`, a registered, detached modem with no
+active data connection that allows LTE may pass the initial checks
+before LTE registration. The card
 probe still precedes the modem-wide SetPacketServiceState request.
 The daemon rechecks the owner and unlocked SIM on return and re-reads
 the idle state. Duplicate notifications for that candidate cause no

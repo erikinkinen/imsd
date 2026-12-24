@@ -57,13 +57,14 @@ void Discovery::Signal(GDBusConnection*, const char*, const char*, const char*,
     const char* iface;
     g_variant_get_child(body, 0, "&s", &iface);
     std::string_view name = iface;
-    if (name != Modem && name != Gpp && name != Voice) return;
+    if (name != Modem && name != Gpp && name != Voice && name != Session) return;
     // Ignore e.g. periodic SignalQuality updates while the SIM is absent.
     Value updates(g_variant_get_child_value(body, 1), g_variant_unref);
     Value invalid(g_variant_get_child_value(body, 2), g_variant_unref);
     for (auto key : {"State", "AccessTechnologies", "Sim", "UnlockRequired", "Drivers", "Plugin",
                      "OperatorCode", "RegistrationState", "Calls", "EmergencyOnly", "Bearers",
-                     "CurrentModes", "PacketServiceState"}) {
+                     "CurrentModes", "PacketServiceState", "Connected", "Interface", "Properties",
+                     "ProfileId", "Ip4Config", "Ip6Config", "DisconnectRequest", "Suspended"}) {
         Value value(g_variant_lookup_value(updates.get(), key, nullptr), g_variant_unref);
         if (value) return self.Changed();
         GVariantIter iter;
@@ -137,7 +138,7 @@ Discovery::Discovery(GDBusConnection* bus, const std::filesystem::path& handoff,
     subscriptions_[1] = subscribe(Service, "org.freedesktop.DBus.ObjectManager", "InterfacesAdded", Root);
     subscriptions_[2] = subscribe(Service, "org.freedesktop.DBus.ObjectManager", "InterfacesRemoved", Root);
     unsigned i = 3;
-    for (auto iface : {Modem, Gpp, Voice})
+    for (auto iface : {Modem, Gpp, Voice, Session})
         subscriptions_[i++] = subscribe(Service, "org.freedesktop.DBus.Properties", "PropertiesChanged",
                                           nullptr, iface);
 }

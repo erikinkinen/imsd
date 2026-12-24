@@ -39,6 +39,13 @@ bool Flag(const Value& dict, const char* key) {
     return g_variant_get_boolean(Field(dict, key, "b").get());
 }
 
+unsigned ProfileNumber(const Value& props, const char* key) {
+    Value value(g_variant_lookup_value(props.get(), key, nullptr), g_variant_unref);
+    if (!value) return 0;
+    Check(g_variant_is_of_type(value.get(), G_VARIANT_TYPE_UINT32));
+    return g_variant_get_uint32(value.get());
+}
+
 Network RegisteredNetwork(const Value& reg) {
     auto code = Text(reg, "OperatorCode");
     Check((code.size() == 5 || code.size() == 6) && Digits(code));
@@ -102,6 +109,23 @@ void Client::FindModem() {
     }
     Check(!modem_.empty());
     network_ = RegisteredNetwork(Properties(modem_, Gpp));
+}
+
+int Client::State(const Value& modem) {
+    return g_variant_get_int32(Field(modem, "State", "i").get());
+}
+
+Client::Paths Client::Bearers() const {
+    auto list = Call(modem_.c_str(), Modem, "ListBearers", nullptr, "(ao)");
+    Paths paths;
+    GVariantIter iter;
+    g_variant_iter_init(&iter, list.get());
+    const char* path;
+    while (g_variant_iter_next(&iter, "&o", &path)) {
+        Check(ObjectPath(path, "/org/freedesktop/ModemManager1/Bearer/") &&
+              paths.emplace(path).second);
+    }
+    return paths;
 }
 
 void Client::SelectModem() {

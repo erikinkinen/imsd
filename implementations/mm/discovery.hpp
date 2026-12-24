@@ -34,7 +34,7 @@ class Discovery {
     std::string basename_, handoffName_, cardName_;
     Fd notify_;
     int parent_{-1}, runtime_{-1};
-    std::array<guint, 6> subscriptions_{};
+    std::array<guint, 7> subscriptions_{};
     guint files_{}, stop_{}, debounce_{};
     bool changed_{}, stopped_{}, failed_{};
 

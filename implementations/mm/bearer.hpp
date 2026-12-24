@@ -26,6 +26,10 @@ std::string Text(const Value& dict, const char* key);
 unsigned Number(const Value& dict, const char* key);
 bool Flag(const Value& dict, const char* key);
 
+// ModemManager omits unset profile fields. Check the type of every
+// present field before deciding whether this is an Internet bearer.
+unsigned ProfileNumber(const Value& props, const char* key);
+
 struct Subscriber {
     std::string imsi, operatorId, equipment;
 };
@@ -53,6 +57,9 @@ protected:
     unsigned Credential(const char* method) const;
     Value Properties(const std::string& path, const char* iface) const;
     void FindModem();
+    static int State(const Value& modem);
+    using Paths = std::set<std::string>;
+    Paths Bearers() const;
     void SelectModem();
     static std::string UnlockedSim(const Value& props);
 };

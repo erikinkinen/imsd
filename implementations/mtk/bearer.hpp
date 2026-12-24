@@ -24,6 +24,7 @@ struct Handoff {
     std::vector<std::string> servers;
 };
 
+bool InternetConnected(const mm::Value& bearer);
 Handoff ParseHandoff(const std::string& data, const mm::Value& bearer, bool allowRoaming);
 std::string ReadHandoff(const std::string& path);
 
@@ -34,9 +35,11 @@ class Bearer : private mm::Client {
     std::function<bool()> stopping_, probeCard_;
     Runtime files_;
 
-    mm::Value Registered(int state, bool* needsAttach = nullptr) const;
+    mm::Value Registered(bool imsConnected, bool* needsAttach = nullptr) const;
 
-    mm::Value Idle(bool* needsAttach = nullptr) const;
+    // Before Connect the only active bearer can be a verified Internet
+    // connection. Its presence must explain MM_MODEM_STATE_CONNECTED.
+    mm::Value Idle(bool* needsAttach = nullptr, Paths* existing = nullptr) const;
 
     // Packet attachment is modem-wide. Never detach on teardown, change
     // the initial APN or replay an ambiguous request on a property burst.

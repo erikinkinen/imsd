@@ -19,6 +19,7 @@ using mm::Check;
 using mm::Field;
 using mm::Flag;
 using mm::Number;
+using mm::ProfileNumber;
 using mm::Text;
 using mm::Value;
 
@@ -33,6 +34,47 @@ static void CheckPlatform(const Value& modem) {
     throw std::runtime_error("unsupported MediaTek SoC modem");
 }
 
+static void CheckImsProfile(const Value& bearer, bool allowRoaming) {
+    auto props = Field(bearer, "Properties", "a{sv}");
+    Check(Number(props, "apn-type") == 4 && Text(props, "apn") == "ims" &&
+          Flag(props, "allow-roaming") == allowRoaming && Number(props, "ip-type") == 4);
+}
+
+// Match the MediaTek SoC plugin's Internet role. There is one non-multiplexed
+// IPv4 link. A dormant profile has no interface, address or assigned CID.
+bool InternetConnected(const Value& bearer) {
+    auto props = Field(bearer, "Properties", "a{sv}");
+    auto apn = Text(props, "apn");
+    auto type = ProfileNumber(props, "apn-type");
+    auto family = ProfileNumber(props, "ip-type");
+    auto auth = ProfileNumber(props, "allowed-auth");
+    Check(!apn.empty() && apn.size() <= 99 && g_ascii_isalnum(apn.front()) &&
+          std::all_of(apn.begin(), apn.end(), [](char c) { return g_ascii_isalnum(c) || c == '.' || c == '-'; }) &&
+          g_ascii_strcasecmp(apn.c_str(), "ims") && g_ascii_strncasecmp(apn.c_str(), "ims.mnc", 7) &&
+          (type == 0 || type == 2 || type == (2 | 8)) && // unspecified, DEFAULT or DEFAULT with MMS
+          (family == 0 || family == 1 || family == G_MAXUINT32) && (!auth || (auth & 1)) &&
+          g_variant_get_int32(Field(props, "profile-id", "i").get()) == -1);
+    for (auto key : {"user", "password"})
+        Check(!Value(g_variant_lookup_value(props.get(), key, nullptr), g_variant_unref));
+    Check(Number(bearer, "BearerType") == 1 && !Flag(bearer, "Multiplexed") &&
+          !Flag(bearer, "Suspended") && !Flag(bearer, "DisconnectRequest"));
+    auto cid = g_variant_get_int32(Field(bearer, "ProfileId", "i").get());
+    auto ip = Field(bearer, "Ip4Config", "a{sv}");
+    auto unused = [](const Value& config) {
+        return Number(config, "method") == 0 && g_variant_n_children(config.get()) == 1;
+    };
+    Check(unused(Field(bearer, "Ip6Config", "a{sv}")));
+    if (!Flag(bearer, "Connected")) {
+        Check(Text(bearer, "Interface").empty() && cid == -1 && unused(ip));
+        return false;
+    }
+    in_addr address{};
+    Check(Text(bearer, "Interface") == Platform::DataDevice && Platform::DataCid(cid) &&
+          Number(ip, "method") == 2 && Number(ip, "prefix") == 32 &&
+          inet_pton(AF_INET, Text(ip, "address").c_str(), &address) == 1 && address.s_addr != INADDR_ANY);
+    return true;
+}
+
 Handoff ParseHandoff(const std::string& data, const Value& bearer, bool allowRoaming) {
     Check(data.size() < 512 && data.find('\0') == std::string::npos);
     std::istringstream input(data);
@@ -45,10 +87,9 @@ Handoff ParseHandoff(const std::string& data, const Value& bearer, bool allowRoa
     Check(env.size() == 4 && env.at("DEV") == Device && env.at("PCSCF_DISCOVERY") == "found");
     Handoff result{env.at("LOCAL"), {}};
     auto ip = Field(bearer, "Ip6Config", "a{sv}");
-    auto props = Field(bearer, "Properties", "a{sv}");
+    CheckImsProfile(bearer, allowRoaming);
     Check(Flag(bearer, "Connected") && Text(bearer, "Interface") == Device &&
-          Text(ip, "address") == result.local && Number(props, "apn-type") == 4 &&
-          Text(props, "apn") == "ims" && Flag(props, "allow-roaming") == allowRoaming && Number(props, "ip-type") == 4);
+          Text(ip, "address") == result.local);
     if (ValidLinkLocal(result.local))
         Check(Number(ip, "method") == 3 && Number(ip, "prefix") == 64);
     else
@@ -76,14 +117,14 @@ std::string ReadHandoff(const std::string& path) {
     return std::string(data, static_cast<std::size_t>(size));
 }
 
-mm::Value Bearer::Registered(int state, bool* needsAttach) const {
+mm::Value Bearer::Registered(bool imsConnected, bool* needsAttach) const {
     mm::Check(!stopping_() && Owner() == owner_);
     auto modem = Properties(modem_, mm::Modem);
     CheckPlatform(modem);
     if (!sim_.empty()) mm::Check(UnlockedSim(modem) == sim_);
     auto reg = Properties(modem_, mm::Gpp);
-    mm::Check(g_variant_get_int32(mm::Field(modem, "State", "i").get()) == state &&
-              mm::RegisteredNetwork(reg) == network_);
+    auto state = State(modem);
+    mm::Check((state == 11 || (!imsConnected && state == 8)) && mm::RegisteredNetwork(reg) == network_);
     auto access = mm::Number(modem, "AccessTechnologies");
     if (autoAttach_) {
         auto modes = mm::Field(modem, "CurrentModes", "(uu)");
@@ -92,7 +133,7 @@ mm::Value Bearer::Registered(int state, bool* needsAttach) const {
         mm::Check(allowed & (1u << 3)); // MM_MODEM_MODE_4G
         auto packet = mm::Number(reg, "PacketServiceState");
         if (needsAttach && packet == 1) { // detached, possibly still on GSM
-            mm::Check(access != 0);
+            mm::Check(access != 0 && state == 8);
             *needsAttach = true;
             return modem;
         }
@@ -102,19 +143,29 @@ mm::Value Bearer::Registered(int state, bool* needsAttach) const {
     return modem;
 }
 
-mm::Value Bearer::Idle(bool* needsAttach) const {
-    auto props = Registered(8, needsAttach); // registered
+mm::Value Bearer::Idle(bool* needsAttach, Paths* existing) const {
+    auto props = Registered(false, needsAttach);
     auto voice = Properties(modem_, mm::Voice);
     mm::Check(!mm::Flag(voice, "EmergencyOnly") && !g_variant_n_children(mm::Field(voice, "Calls", "ao").get()));
-    auto list = Call(modem_.c_str(), mm::Modem, "ListBearers", nullptr, "(ao)");
-    mm::Check(g_variant_n_children(list.get()) == (path_.empty() ? 0u : 1u));
+    auto paths = Bearers();
     if (!path_.empty()) {
-        const char* path;
-        g_variant_get_child(list.get(), 0, "&o", &path);
-        mm::Check(path_ == path);
+        mm::Check(paths.erase(path_) == 1);
+        auto own = Properties(path_, mm::Session);
+        CheckImsProfile(own, network_.roaming);
+        mm::Check(!mm::Flag(own, "Connected") && mm::Text(own, "Interface").empty());
     }
+    // Bound synchronous property reads even when many stale objects
+    // remain exported. Never modify a foreign object to make space.
+    mm::Check(paths.size() <= 16);
+    unsigned active{};
+    for (const auto& path : paths) {
+        mm::Check(!stopping_());
+        if (InternetConnected(Properties(path, mm::Session))) ++active;
+    }
+    mm::Check(active == unsigned(State(props) == 11));
     struct stat st{};
-    mm::Check(lstat(files_.handoff.c_str(), &st) < 0 && errno == ENOENT && !stopping_());
+    mm::Check(lstat(files_.handoff.c_str(), &st) < 0 && errno == ENOENT && !stopping_() && Owner() == owner_);
+    if (existing) *existing = std::move(paths);
     return props;
 }
 
@@ -184,7 +235,10 @@ void Bearer::Discover(int waitFd) {
 }
 
 Handoff Bearer::CurrentHandoff() const {
-    Registered(11); // connected
+    Registered(true);
+    // Internet may come and go independently. Only the IMS bearer
+    // and its handoff participate in the running session's health.
+    mm::Check(Bearers().contains(path_));
     auto props = Properties(path_, mm::Session);
     auto data = ParseHandoff(ReadHandoff(files_.handoff), props, network_.roaming);
     mm::Check(!stopping_() && Owner() == owner_);
@@ -193,7 +247,7 @@ Handoff Bearer::CurrentHandoff() const {
 
 void Bearer::Activate(bool gen) {
     auto connect = [&] {
-        if (peer_) Registered(8);
+        if (peer_) Idle();
         mm::Check(!stopping_() && Owner() == owner_);
         Call(path_.c_str(), mm::Session, "Connect", nullptr, "()", 190);
         mm::Check(!stopping_() && Owner() == owner_);
@@ -230,7 +284,7 @@ bool Bearer::CardCurrent() const {
 
 mm::Subscriber Bearer::Subscriber() const {
     mm::Check(peer_ && !path_.empty());
-    auto modem = Registered(11);
+    auto modem = Registered(true);
     auto sim = Properties(sim_, mm::Sim);
     mm::Subscriber info{mm::Text(sim, "Imsi"), mm::Text(sim, "OperatorIdentifier"), {}};
     mm::Check(mm::Flag(sim, "Active") && mm::Digits(info.imsi) && mm::Digits(info.operatorId) &&
@@ -261,6 +315,8 @@ void Bearer::Connect(bool gen, bool transportOnly, int waitFd, bool autoAttach) 
     struct stat dir{};
     mm::Check(lstat(files_.dir.c_str(), &dir) == 0 && S_ISDIR(dir.st_mode) &&
               dir.st_uid == geteuid() && (dir.st_mode & 07777) == 0700);
+    Paths existing;
+    Idle(nullptr, &existing);
     GVariantBuilder props;
     g_variant_builder_init(&props, G_VARIANT_TYPE_VARDICT);
     g_variant_builder_add(&props, "{sv}", "apn", g_variant_new_string("ims"));
@@ -269,7 +325,7 @@ void Bearer::Connect(bool gen, bool transportOnly, int waitFd, bool autoAttach) 
     g_variant_builder_add(&props, "{sv}", "ip-type", g_variant_new_uint32(4));
     auto result = Call(modem_.c_str(), mm::Modem, "CreateBearer", g_variant_new("(a{sv})", &props), "(o)", 30);
     auto path = g_variant_get_string(result.get(), nullptr);
-    mm::Check(mm::ObjectPath(path, "/org/freedesktop/ModemManager1/Bearer/"));
+    mm::Check(mm::ObjectPath(path, "/org/freedesktop/ModemManager1/Bearer/") && !existing.contains(path));
     path_ = path;
     try {
         Idle();
@@ -300,11 +356,19 @@ bool Bearer::Close() noexcept {
     if (path_.empty()) return true;
     bool ok = true;
     try {
-        if (mm::Flag(Properties(path_, mm::Session), "Connected"))
+        auto own = Properties(path_, mm::Session);
+        CheckImsProfile(own, network_.roaming);
+        if (mm::Flag(own, "Connected")) {
+            mm::Check(mm::Text(own, "Interface") == Device);
             Call(path_.c_str(), mm::Session, "Disconnect", nullptr, "()", 75);
+        }
     } catch (...) { ok = false; }
     try {
+        auto own = Properties(path_, mm::Session);
+        CheckImsProfile(own, network_.roaming);
+        mm::Check(!mm::Flag(own, "Connected") && mm::Text(own, "Interface").empty());
         Call(modem_.c_str(), mm::Modem, "DeleteBearer", g_variant_new("(o)", path_.c_str()), "()", 30);
+        mm::Check(!Bearers().contains(path_));
     } catch (...) { ok = false; }
     path_.clear();
     return ok;

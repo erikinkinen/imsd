@@ -47,17 +47,16 @@ Set `IMSD_BACKEND=mtk-soc` in `/etc/imsd.env` before
 starting `imsd.service`. Use a service override with `TimeoutStopSec=360`
 for a pending Connect followed by Disconnect and DeleteBearer. Use
 `Restart=no` for a single attempt. Starting the service requests a live
-IMS connection. It requires a single idle modem registered on LTE, a
-supported USIM and no other bearer or call. imsd reads the serving
+IMS connection. It requires a single modem registered on LTE, a
+supported USIM and no call in progress. imsd reads the serving
 network from ModemManager and requests roaming permission for the IMS
 bearer only when the modem is already roaming. A change of operator or
 roaming status ends the session. ModemManager continues to handle SMS.
 
 For a modem that appears after service startup, run `imsd --wait-ready`
 with `IMSD_BACKEND=mtk-soc`. The process waits for ModemManager, an unlocked SIM,
-an idle registered LTE modem, the operator and the private card socket.
-It starts the normal connection automatically when eligible. An existing
-bearer object, even a disconnected one, keeps the service waiting.
+a registered LTE modem, the operator and the private card socket.
+It starts the normal connection automatically when eligible.
 If the socket is bound but not yet listening, imsd retries the local
 connection after 200, 400 and 800 ms, then waits for another event.
 A refused USIM probe or bearer request ends the attempt. The session
@@ -75,7 +74,15 @@ creating the IMS bearer. It leaves the initial APN, radio modes and
 ordinary data profiles alone. Attachment is modem-wide and can use
 carrier service even with desktop mobile data disabled. Stopping imsd
 releases its IMS bearer and leaves packet attachment to ModemManager.
-On a modem limited to one bearer, IMS occupies the slot until released.
+
+With a matching ModemManager plugin that supports both links, a single
+Internet connection on `ccmni0` can stay up while imsd starts. Disconnected
+Internet profiles may also remain present. A second IMS bearer, an
+unrecognized profile or an inconsistent connection state prevents startup.
+The NetworkManager integration must disconnect its data bearer by path.
+A modem-wide disconnect also releases IMS. imsd changes only its own
+bearer and never configures the Internet interface. On a modem limited
+to one bearer, IMS still occupies the slot until released.
 
 The backend takes its local address and IPv6 proxies from the connected
 bearer. It ignores `DEV`, `LOCAL`, `PCSCF`, `PCSCF_DISCOVERED`, `RESUME`

@@ -35,7 +35,7 @@ unsigned Number(const Value& dict, const char* key);
 bool Flag(const Value& dict, const char* key);
 
 // ModemManager omits unset profile fields. Check the type of every
-// present field before deciding whether this is an Internet bearer.
+// present field before deciding whether this is an ordinary data bearer.
 unsigned ProfileNumber(const Value& props, const char* key);
 
 struct Subscriber {

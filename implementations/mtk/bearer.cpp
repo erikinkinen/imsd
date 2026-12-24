@@ -40,9 +40,9 @@ static void CheckImsProfile(const Value& bearer, bool allowRoaming) {
           Flag(props, "allow-roaming") == allowRoaming && Number(props, "ip-type") == 4);
 }
 
-// Match the MediaTek SoC plugin's Internet role. There is one non-multiplexed
-// IPv4 link. A dormant profile has no interface, address or assigned CID.
-bool InternetConnected(const Value& bearer) {
+// Internet and dedicated MMS share one non-multiplexed MT6293 IPv4
+// link. A dormant profile has no interface, address or assigned CID.
+bool DataConnected(const Value& bearer) {
     auto props = Field(bearer, "Properties", "a{sv}");
     auto apn = Text(props, "apn");
     auto type = ProfileNumber(props, "apn-type");
@@ -51,11 +51,24 @@ bool InternetConnected(const Value& bearer) {
     Check(!apn.empty() && apn.size() <= 99 && g_ascii_isalnum(apn.front()) &&
           std::all_of(apn.begin(), apn.end(), [](char c) { return g_ascii_isalnum(c) || c == '.' || c == '-'; }) &&
           g_ascii_strcasecmp(apn.c_str(), "ims") && g_ascii_strncasecmp(apn.c_str(), "ims.mnc", 7) &&
-          (type == 0 || type == 2 || type == (2 | 8)) && // unspecified, DEFAULT or DEFAULT with MMS
-          (family == 0 || family == 1 || family == G_MAXUINT32) && (!auth || (auth & 1)) &&
           g_variant_get_int32(Field(props, "profile-id", "i").get()) == -1);
     for (auto key : {"user", "password"})
         Check(!Value(g_variant_lookup_value(props.get(), key, nullptr), g_variant_unref));
+    if (type == 8) { // MM_BEARER_APN_TYPE_MMS
+        // The plugin accepts only explicit IPv4 and unauthenticated
+        // activation for a dedicated MMS profile. Never claim its port.
+        Check(family == 1 && (auth == 0 || auth == 1));
+        for (auto key : {"profile-name", "number"})
+            Check(!Value(g_variant_lookup_value(props.get(), key, nullptr), g_variant_unref));
+        for (auto key : {"multiplex", "rm-protocol", "access-type-preference", "roaming-allowance"})
+            Check(ProfileNumber(props, key) == 0);
+        Value force(g_variant_lookup_value(props.get(), "force", nullptr), g_variant_unref);
+        Check(!force || (g_variant_is_of_type(force.get(), G_VARIANT_TYPE_BOOLEAN) && !g_variant_get_boolean(force.get())));
+    } else {
+        // Unspecified, DEFAULT or DEFAULT with MMS.
+        Check((type == 0 || type == 2 || type == (2 | 8)) &&
+              (family == 0 || family == 1 || family == G_MAXUINT32) && (!auth || (auth & 1)));
+    }
     Check(Number(bearer, "BearerType") == 1 && !Flag(bearer, "Multiplexed") &&
           !Flag(bearer, "Suspended") && !Flag(bearer, "DisconnectRequest"));
     auto cid = g_variant_get_int32(Field(bearer, "ProfileId", "i").get());
@@ -179,7 +192,7 @@ mm::Value Bearer::Idle(bool* needsAttach, Paths* existing) const {
     unsigned active{};
     for (const auto& path : paths) {
         mm::Check(!stopping_());
-        if (InternetConnected(Properties(path, mm::Session))) ++active;
+        if (DataConnected(Properties(path, mm::Session))) ++active;
     }
     mm::Check(active == unsigned(State(props) == 11));
     mm::Check(HandoffGone() && !stopping_() && Owner() == owner_);
@@ -254,7 +267,7 @@ void Bearer::Discover(int waitFd) {
 
 Handoff Bearer::CurrentHandoff() const {
     Registered(true);
-    // Internet may come and go independently. Only the IMS bearer
+    // Data may come and go independently. Only the IMS bearer
     // and its handoff participate in the running session's health.
     mm::Check(Bearers().contains(path_));
     auto props = Properties(path_, mm::Session);

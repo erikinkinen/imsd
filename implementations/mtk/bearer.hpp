@@ -24,7 +24,7 @@ struct Handoff {
     std::vector<std::string> servers;
 };
 
-bool InternetConnected(const mm::Value& bearer);
+bool DataConnected(const mm::Value& bearer);
 Handoff ParseHandoff(const std::string& data, const mm::Value& bearer, bool allowRoaming);
 std::string ReadHandoff(const std::string& path);
 
@@ -45,7 +45,7 @@ class Bearer : private mm::Client {
 
     mm::Value Registered(bool imsConnected, bool* needsAttach = nullptr) const;
 
-    // Before Connect the only active bearer can be a verified Internet
+    // Before Connect the only active bearer can be a verified data
     // connection. Its presence must explain MM_MODEM_STATE_CONNECTED.
     mm::Value Idle(bool* needsAttach = nullptr, Paths* existing = nullptr) const;
 

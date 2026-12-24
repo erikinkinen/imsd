@@ -60,18 +60,20 @@ GVariant* BearerProperties(bool connected, const char* local = "fe80::4", unsign
 }
 
 enum class Data {
-    Missing, Idle, Active, Untyped, Shared, Mms, Reserved, Unknown, WrongFamily,
+    Missing, Idle, Active, Untyped, Shared, Mms, IdleMms, Reserved, Unknown, WrongFamily,
     WrongPort, Suspended, BadAddress, StalePort, StaleAddress, BadType
 };
 
 bool Online(Data data) {
-    return data != Data::Missing && data != Data::Idle && data != Data::StalePort && data != Data::StaleAddress;
+    return data != Data::Missing && data != Data::Idle && data != Data::IdleMms &&
+           data != Data::StalePort && data != Data::StaleAddress;
 }
 
-GVariant* InternetProperties(Data data) {
+GVariant* DataProperties(Data data) {
     bool up = Online(data);
-    auto apn = data == Data::Reserved ? "ImS.mnc001.mcc001.gprs" : "test.data";
-    unsigned type = data == Data::Mms ? 8u : data == Data::Shared ? 10u : data == Data::Unknown ? 32u : 2u;
+    bool mms = data == Data::Mms || data == Data::IdleMms;
+    auto apn = data == Data::Reserved ? "ImS.mnc001.mcc001.gprs" : mms ? "test.messaging" : "test.data";
+    unsigned type = mms ? 8u : data == Data::Shared ? 10u : data == Data::Unknown ? 32u : 2u;
     auto props = data == Data::Untyped ?
         g_variant_new_parsed("{'apn': <'test'>, 'profile-id': <int32 -1>}") :
         g_variant_new_parsed("{'apn': <%s>, 'profile-id': <int32 -1>, 'apn-type': <%*>, 'ip-type': <%u>}",
@@ -251,7 +253,7 @@ struct Mock {
             if (name == mm::Session && (path == Internet || path == Other)) {
                 auto role = path == Internet ? data.load() : other.load();
                 Check(role != Data::Missing, "missing peer");
-                return g_variant_new("(@a{sv})", InternetProperties(role));
+                return g_variant_new("(@a{sv})", DataProperties(role));
             }
             Check(path == (name == mm::Session ? Path : Modem), "wrong properties object");
             if (name == mm::Modem) {
@@ -271,7 +273,7 @@ struct Mock {
                         active ? g_variant_new_parsed("[objectpath '/call']") : g_variant_new_parsed("@ao []"),
                         int(emergency));
             if (name == mm::Session && replace)
-                return g_variant_new("(@a{sv})", InternetProperties(Data::Active));
+                return g_variant_new("(@a{sv})", DataProperties(Data::Active));
             if (name == mm::Session)
                 return g_variant_new("(@a{sv})", BearerProperties(connected, "fe80::4", 3, 64, allowRoaming));
         }
@@ -512,23 +514,27 @@ void AttachmentTests() {
 }
 
 void PeerDiscovery() {
-    for (std::string_view kind : {"idle", "active", "late", "detached"}) {
+    for (std::string_view kind : {"idle", "active", "late", "detached", "idle-mms", "active-mms", "detached-mms"}) {
         mm::DiscoveryWake wake;
         Mock mock(true);
         Own(mock, true);
         link::Fd listener(socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0));
         Socket(mock, listener.fd);
-        mock.data = kind == "idle" ? Data::Idle : kind == "late" ? Data::Suspended : Data::Active;
-        if (kind == "idle" || kind == "detached") mock.packet = 1;
+        bool idle = kind.starts_with("idle");
+        bool detached = kind.starts_with("detached");
+        auto role = kind.ends_with("-mms") ? (idle ? Data::IdleMms : Data::Mms) :
+                                             (idle ? Data::Idle : Data::Active);
+        mock.data = kind == "late" ? Data::Suspended : role;
+        if (idle || detached) mock.packet = 1;
         unsigned probes{}, step{};
         Bearer bearer([] { return false; }, [&] {
-            Check(mock.data != Data::Suspended && kind != "detached", "probed with unsafe peer");
+            Check(mock.data != Data::Suspended && !detached, "probed with unsafe peer");
             ++probes;
             return true;
         }, mock.Runtime());
         std::function<void()> tick = [&] {
             Check(!mock.create && !mock.attach && !probes && ++step == 1, "unexpected peer wait");
-            if (kind == "detached") mm::DiscoveryWake::Notify();
+            if (detached) mm::DiscoveryWake::Notify();
             else {
                 Check(kind == "late", "valid peer rejected");
                 mock.data = Data::Active;
@@ -540,18 +546,18 @@ void PeerDiscovery() {
         try { bearer.Connect(false, false, wake.Get(), true); }
         catch (const mm::DiscoveryStopped&) { stopped = true; }
         g_source_remove(id);
-        if (kind == "detached") {
+        if (detached) {
             Check(stopped && !mock.attach && !probes && !mock.create, "active peer triggered attachment");
         } else {
-            Check(!stopped && probes == 1 && mock.attach == unsigned(kind == "idle") &&
+            Check(!stopped && probes == 1 && mock.attach == unsigned(idle) &&
                   mock.create == 1 && mock.start == 1 && bearer.Healthy() && bearer.Close() &&
                   mock.stop == 1 && mock.remove == 1 && mock.packet == 2, "peer discovery");
             bearer.VerifyIdle();
         }
-        Check(!mock.bad && mock.data == (kind == "idle" ? Data::Idle : Data::Active), "peer mutation");
+        Check(!mock.bad && mock.data == role, "peer mutation");
         Own(mock, false);
     }
-    std::puts("PASS discovery with Internet, bearer-only wakeup and packet attachment only with idle data");
+    std::puts("PASS discovery with Internet or MMS, bearer-only wakeup and packet attachment only with idle data");
 }
 
 void ModemRemovalTests() {
@@ -1155,9 +1161,38 @@ void Lifecycle() {
     }
 }
 
+void MmsProfiles() {
+    auto peer = [](const char* key, GVariant* field) {
+        mm::Value base(g_variant_ref_sink(DataProperties(Data::Mms)), g_variant_unref);
+        auto profile = mm::Field(base, "Properties", "a{sv}");
+        GVariantDict props, bearer;
+        g_variant_dict_init(&props, profile.get());
+        if (field) g_variant_dict_insert_value(&props, key, field);
+        else g_variant_dict_remove(&props, key);
+        g_variant_dict_init(&bearer, base.get());
+        g_variant_dict_insert_value(&bearer, "Properties", g_variant_dict_end(&props));
+        return DataConnected(mm::Value(g_variant_dict_end(&bearer), g_variant_unref));
+    };
+    Check(peer("allowed-auth", g_variant_new_uint32(1)) && peer("force", g_variant_new_boolean(false)) &&
+          peer("allow-roaming", g_variant_new_boolean(true)), "valid dedicated MMS profile");
+    Refused([&] { peer("ip-type", nullptr); });
+    Refused([&] { peer("ip-type", g_variant_new_uint32(G_MAXUINT32)); });
+    Refused([&] { peer("allowed-auth", g_variant_new_uint32(3)); });
+    Refused([&] { peer("profile-id", g_variant_new_int32(1)); });
+    Refused([&] { peer("apn", g_variant_new_string("ims")); });
+    Refused([&] { peer("apn-type", g_variant_new_uint32(8 | 4)); });
+    Refused([&] { peer("force", g_variant_new_boolean(true)); });
+    Refused([&] { peer("force", g_variant_new_uint32(0)); });
+    for (auto key : {"user", "password", "profile-name", "number"})
+        Refused([&] { peer(key, g_variant_new_string("test")); });
+    for (auto key : {"multiplex", "rm-protocol", "access-type-preference", "roaming-allowance"})
+        Refused([&] { peer(key, g_variant_new_uint32(1)); });
+    std::puts("PASS dedicated MMS requires explicit IPv4, no authentication, no force and no profile override");
+}
+
 void Coexistence() {
     auto running = [] { return false; };
-    for (auto role : {Data::Missing, Data::Idle, Data::Active, Data::Untyped, Data::Shared}) {
+    for (auto role : {Data::Missing, Data::Idle, Data::Active, Data::Untyped, Data::Shared, Data::Mms, Data::IdleMms}) {
         Mock mock;
         mock.data = role;
         mock.other = Data::Idle;
@@ -1165,6 +1200,10 @@ void Coexistence() {
         Bearer bearer(running, [&] { ++probes; return true; }, mock.Runtime());
         bearer.Connect(false, false);
         Check(probes == 1 && mock.create == 1 && mock.start == 1 && bearer.Healthy(), "coexistence");
+        mock.data = Data::Mms;
+        Check(bearer.Healthy(), "late MMS");
+        mock.data = Data::IdleMms;
+        Check(bearer.Healthy(), "MMS disconnected");
         mock.data = Data::Active;
         Check(bearer.Healthy(), "late data");
         mock.data = Data::Idle;
@@ -1176,8 +1215,8 @@ void Coexistence() {
               mock.other == Data::Idle && !mock.bad, "peer cleanup");
         bearer.VerifyIdle();
     }
-    std::puts("PASS data and IMS in either order, CID zero, dormant objects and independent release");
-    for (auto role : {Data::Mms, Data::Reserved, Data::Unknown, Data::WrongFamily, Data::WrongPort,
+    std::puts("PASS Internet or dedicated MMS and IMS in either order, CID zero, dormant objects and independent release");
+    for (auto role : {Data::Reserved, Data::Unknown, Data::WrongFamily, Data::WrongPort,
                       Data::Suspended, Data::BadAddress, Data::StalePort, Data::StaleAddress, Data::BadType}) {
         Mock mock;
         mock.data = role;
@@ -1283,6 +1322,7 @@ void MonitorIdentity() {
 int main() {
     if (std::getenv("IMSD_TEST_DISCOVERY")) { DiscoveryTests(); return 0; }
     HandoffTests();
+    MmsProfiles();
     Transport();
     Platforms();
     Registration();

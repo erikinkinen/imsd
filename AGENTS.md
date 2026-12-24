@@ -1503,7 +1503,9 @@ The same private bus tests cover opt-in packet attachment, missing or
 unsupported SIMs, rejected requests, LTE mode selection, property bursts
 and changes of owner or SIM while a request is outstanding.
 
-The same discovery suite interrupts active sessions with Internet up.
+The discovery suite checks both active and dormant dedicated MMS
+profiles and refuses attachment while the shared data port is active.
+It also interrupts active sessions with Internet up.
 It verifies the restart decision, pinned cleanup, replaced and closed
 owner connections, bus loss, a stale handoff and a reused bearer path.
 
@@ -2420,18 +2422,21 @@ handoff and interface while the engine runs.
 
 Before probing and again before and after CreateBearer, read the
 pinned modem's ListBearers and inspect the other paths. Allow up to
-16 Internet objects, with at most one connected. A registered modem
+16 data objects, with at most one connected. A registered modem
 (state 8) has none connected. A connected modem (state 11) must have
 one on `ccmni0` with a static IPv4 /32 and an assigned CID, including
 CID zero. A disconnected profile has no interface or CID. The profile
-must match the plugin's unauthenticated Internet role, which permits
-an omitted APN type, DEFAULT or DEFAULT with MMS. Reject duplicate
-paths, unknown roles and any other IMS object. Discovery also watches
+must match a role accepted by the MediaTek SoC plugin. Internet permits
+an omitted APN type, DEFAULT or DEFAULT with MMS. A dedicated MMS
+profile requires explicit IPv4, omitted authentication or NONE, no
+credentials and no force, profile selection, multiplexing or access
+overrides. MMS and Internet share the same port and CID checks.
+Reject duplicate paths, unknown roles and any other IMS object. Discovery also watches
 bearer property changes so a transient data state can clear on its own.
 
 CreateBearer must return a fresh path with the requested IMS profile.
 The running session checks that path and the private handoff. Changes
-to the independently managed Internet connection do not force IMS
+to the independently managed Internet or MMS connection do not force IMS
 re-registration. During rollback or shutdown, verify the IMS profile
 again before Disconnect and DeleteBearer, then check that the path is
 gone. Never disconnect a different bearer or issue a global disconnect.

@@ -88,13 +88,15 @@ ordinary data profiles alone. Attachment is modem-wide and can use
 carrier service even with desktop mobile data disabled. Stopping imsd
 releases its IMS bearer and leaves packet attachment to ModemManager.
 
-With a matching ModemManager plugin that supports both links, a single
-Internet connection on `ccmni0` can stay up while imsd starts. Disconnected
-Internet profiles may also remain present. A second IMS bearer, an
-unrecognized profile or an inconsistent connection state prevents startup.
+With a matching ModemManager plugin that supports both links, one
+Internet or dedicated MMS connection on `ccmni0` can stay up while
+imsd starts. These services share the same data port. Dedicated MMS
+requires an explicit IPv4 profile without authentication. Disconnected
+profiles may remain present. A second IMS bearer, an unrecognized
+profile or an inconsistent connection state prevents startup.
 The NetworkManager integration must disconnect its data bearer by path.
 A modem-wide disconnect also releases IMS. imsd changes only its own
-bearer and never configures the Internet interface. On a modem limited
+bearer and never configures the shared data interface. On a modem limited
 to one bearer, IMS still occupies the slot until released.
 
 The backend takes its local address and IPv6 proxies from the connected

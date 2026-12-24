@@ -104,4 +104,19 @@ void Client::FindModem() {
     network_ = RegisteredNetwork(Properties(modem_, Gpp));
 }
 
+void Client::SelectModem() {
+    modem_.clear();
+    owner_ = Owner();
+    Check(g_dbus_is_unique_name(owner_.c_str()) && Credential("GetConnectionUnixUser") == geteuid());
+    FindModem();
+}
+
+std::string Client::UnlockedSim(const Value& props) {
+    auto sim = Field(props, "Sim", "o");
+    auto path = g_variant_get_string(sim.get(), nullptr);
+    Check(ObjectPath(path, "/org/freedesktop/ModemManager1/SIM/") &&
+          Number(props, "UnlockRequired") == 1); // MM_MODEM_LOCK_NONE
+    return path;
+}
+
 } // namespace imsd::mm

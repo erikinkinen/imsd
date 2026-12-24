@@ -1,0 +1,27 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-only
+# Exercise manager ownership changes on a bus accessible only to this test.
+set -eu
+umask 077
+ulimit -c 0
+testbin=$(realpath "${1:-build/native/test-bearer}")
+test -x "$testbin"
+work=$(mktemp -d "$PWD/discovery.XXXXXXXX")
+trap 'rm -f "$work/bus" "$work/bus.conf"; rmdir "$work"' EXIT
+cd "$work"
+cat >bus.conf <<'XML'
+<busconfig>
+  <type>session</type><auth>EXTERNAL</auth>
+  <listen>unix:path=/proc/self/cwd/bus</listen>
+  <policy context="default">
+    <allow send_destination="*" />
+    <allow receive_sender="*" />
+    <allow own="*" />
+  </policy>
+</busconfig>
+XML
+export DBUS_SYSTEM_BUS_ADDRESS=unix:path=/proc/self/cwd/no-system-bus
+dbus-run-session --config-file=bus.conf -- sh -ec '
+    test -S ./bus
+    IMSD_TEST_DISCOVERY=1 G_DEBUG=fatal-warnings exec "$1"
+' sh "$testbin"

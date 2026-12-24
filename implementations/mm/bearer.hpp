@@ -8,6 +8,7 @@ namespace imsd::mm {
 inline constexpr char Service[] = "org.freedesktop.ModemManager1";
 inline constexpr char Root[] = "/org/freedesktop/ModemManager1";
 inline constexpr char Modem[] = "org.freedesktop.ModemManager1.Modem";
+inline constexpr char Sim[] = "org.freedesktop.ModemManager1.Sim";
 inline constexpr char Gpp[] = "org.freedesktop.ModemManager1.Modem.Modem3gpp";
 inline constexpr char Voice[] = "org.freedesktop.ModemManager1.Modem.Voice";
 inline constexpr char Session[] = "org.freedesktop.ModemManager1.Bearer";
@@ -24,6 +25,10 @@ std::string Text(const Value& dict, const char* key);
 
 unsigned Number(const Value& dict, const char* key);
 bool Flag(const Value& dict, const char* key);
+
+struct Subscriber {
+    std::string imsi, operatorId, equipment;
+};
 
 struct Network {
     std::string code;
@@ -48,6 +53,8 @@ protected:
     unsigned Credential(const char* method) const;
     Value Properties(const std::string& path, const char* iface) const;
     void FindModem();
+    void SelectModem();
+    static std::string UnlockedSim(const Value& props);
 };
 
 } // namespace imsd::mm

@@ -1491,6 +1491,15 @@ The link test advances a synthetic clock through renewal, timeout,
 expiry and rollback. The bearer test changes the ModemManager owner,
 registration, bearer and handoff during the exchange on a private peer.
 
+Run `sh tests/MtkSoc/test-discovery /path/to/test-bearer` for the optional
+discovery cases. It sets `IMSD_TEST_DISCOVERY=1` on an isolated session
+bus listening at `unix:path=/proc/self/cwd/bus` in a private test
+directory. Both the mock manager and the client open
+that socket directly. The tests cover owner replacement, interface
+arrival, operator, SIM, registration, call and bearer changes, a late
+runtime directory, queued file events, delayed listen, card permissions,
+peer identity, rejection and SIGTERM. Run the default bearer tests separately.
+
 The following modes access hardware. As root, `imsd --check-usim` probes
 the plugin without sending an AKA challenge. The other modes require the
 MediaTek SoC settings in the README and a root-owned 0700 runtime directory.
@@ -2402,6 +2411,25 @@ routes on the dedicated interface. For a link-local handoff it solicits
 the advertised IPv6 prefix first. A worker rechecks the owner, registration,
 handoff and interface while the engine runs.
 
+With `--wait-ready`, the daemon holds the runtime lock while waiting.
+It watches the manager name, modem interfaces, selected property changes
+and the card directory. A short one-shot timer coalesces notifications.
+Discovery repeats read-only checks if readiness changes before the probe.
+The card probe checks the PID of the pinned ModemManager owner as well as
+root credentials. A stale listener receives no request. A bound socket
+can start listening without another file event. Only ECONNREFUSED before
+the probe send gets three timed retries at 200, 400 and 800 ms, after
+which discovery again requires an event. A send attempt ends discovery.
+The modem must still be idle with the same unlocked SIM after the probe.
+Bearer creation, activation and health checks require the pinned SIM path
+and unlocked state. Bring-up reads the subscriber and equipment properties
+from the pinned bus owner and paths without repeating the probe. The card
+exchange verifies the recorded Unix peer PID and checks the owner and SIM
+before and after authentication. Location and packet-service queries use
+the same modem path and discard replies when the owner or SIM changed.
+The usual session teardown applies.
+SIGTERM and SIGINT wake an idle wait through a scoped eventfd.
+
 For a link-local handoff the same worker solicits the prefix again
 halfway through its preferred lifetime or 60 seconds before expiry,
 whichever comes later. The deadline uses `CLOCK_BOOTTIME`, including
@@ -2478,6 +2506,8 @@ packet with single spaces between fields and no line ending or NUL.
 `invalid PipeWire node or remote name` indicates a configuration error
 in the optional audio targets or remote server name.
 
+`waiting for MT6293 IMS prerequisites` identifies the optional discovery
+phase before bearer creation. It reveals no SIM or operator information.
 MT6293 suppresses the detailed logs below. Look for `MT6293 IMS bearer ready`,
 `IMS registration active` or `inactive`, and `MT6293 IMS bearer released`.
 `MT6293 IMS prefix renewed` confirms the address update.

@@ -3,6 +3,7 @@
 #pragma once
 
 #include "mm/bearer.hpp"
+#include "mm/discovery.hpp"
 #include "mtk/platform.hpp"
 
 namespace imsd::mtk_soc {
@@ -27,13 +28,18 @@ Handoff ParseHandoff(const std::string& data, const mm::Value& bearer, bool allo
 std::string ReadHandoff(const std::string& path);
 
 class Bearer : private mm::Client {
-    std::string path_;
+    std::string path_, sim_;
+    unsigned peer_{};
     std::function<bool()> stopping_, probeCard_;
     Runtime files_;
 
-    void RegisteredLTE(int state) const;
+    mm::Value RegisteredLTE(int state) const;
 
-    void Idle() const;
+    mm::Value Idle() const;
+
+    // Only read-only checks may be repeated. Even the final idle check
+    // can race bearer creation or an owner change before the card probe.
+    void Discover(int waitFd);
 
     Handoff CurrentHandoff() const;
 
@@ -50,7 +56,18 @@ public:
     Bearer& operator=(const Bearer&) = delete;
     ~Bearer() { Close(); }
 
-    void Connect(bool gen, bool transportOnly);
+    const std::string& ModemPath() const { return modem_; }
+    const std::string& ManagerOwner() const { return owner_; }
+
+    unsigned CardPeer() const { return peer_; }
+
+    // The slot and modem path may outlive the subscriber. The unique
+    // bus name and unlocked SIM object must still belong to this session.
+    bool CardCurrent() const;
+
+    mm::Subscriber Subscriber() const;
+
+    void Connect(bool gen, bool transportOnly, int waitFd = -1);
 
     bool Healthy() const;
 

@@ -16,14 +16,18 @@ public:
     Card(decltype(connect_) openPeer, decltype(getsockopt_) readOption)
         : connect_(openPeer), getsockopt_(readOption) {}
 
+    enum class Retry { Never, OnChange, Listener };
+
 private:
-    std::optional<std::vector<std::uint8_t>> Exchange(std::span<const std::uint8_t> request) const;
+    std::optional<std::vector<std::uint8_t>> Exchange(std::span<const std::uint8_t> request,
+                                                      unsigned expected = 0, Retry* retry = nullptr) const;
 
 public:
-    bool Probe() const;
+    bool Probe(unsigned expected = 0, Retry* retry = nullptr) const;
 
     std::optional<imsd::aka::AkaResult> Authenticate(std::span<const std::uint8_t> challenge,
-                                                     std::span<const std::uint8_t> token) const;
+                                                     std::span<const std::uint8_t> token,
+                                                     unsigned expected = 0) const;
 };
 
 } // namespace imsd::mtk_soc

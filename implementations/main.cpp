@@ -33,6 +33,7 @@ its subscriber set on the main thread too.
   --check-transport   verify Gen93 management transport before activation
   --check-bearer      exercise the IMS bearer and routes without SIP
   --gen93             use Gen93 activation instead of the default AT path
+  --wait-ready        wait for MediaTek SoC readiness before one normal startup
 */
 
 #include <arpa/inet.h>
@@ -4232,7 +4233,10 @@ gboolean OnTerm(gpointer loop) {
 // even while a bounded ModemManager operation is in flight.
 static_assert(std::atomic<bool>::is_always_lock_free);
 std::atomic<bool> PendingStop{false};
-void RequestStop(int) { PendingStop.store(true); }
+void RequestStop(int) {
+    PendingStop.store(true);
+    imsd::mm::DiscoveryWake::Notify();
+}
 
 int RunDaemon(bool session, imsd::Backend& backend) {
     auto* bearer = backend.Managed();
@@ -4370,9 +4374,10 @@ int main(int argc, char** argv) {
     const bool transport = mode == "--check-transport";
     const bool check = mode == "--check-bearer";
     const bool gen93 = mode == "--gen93";
+    const bool waitReady = mode == "--wait-ready";
     const bool probe = mode == "--check-usim";
     if (argc > 2 || (!NativePdn && backend != "qmi") ||
-        (argc == 2 && !(probe || (NativePdn ? transport || check || gen93 : session)))) {
+        (argc == 2 && !(probe || (NativePdn ? transport || check || gen93 || waitReady : session)))) {
         std::println(std::cerr, "imsd: invalid backend or option");
         return 2;
     }
@@ -4406,7 +4411,11 @@ int main(int argc, char** argv) {
     umask(0077);
     try {
         imsd::mtk_soc::Session pdn([] { return PendingStop.load(); });
-        pdn.Start(gen93 || transport, transport);
+        if (waitReady) {
+            imsd::mm::DiscoveryWake wake;
+            std::println(std::cerr, "imsd: waiting for MT6293 IMS prerequisites");
+            pdn.Start(false, false, wake.Get());
+        } else pdn.Start(gen93 || transport, transport);
         if (!transport) std::println(std::cerr, "imsd: MT6293 IMS bearer ready");
         int rc = (check || transport) ? 0 : RunDaemon(false, pdn);
         if (!pdn.Close()) {
@@ -4416,6 +4425,8 @@ int main(int argc, char** argv) {
         if (check) pdn.VerifyIdle();
         if (!transport) std::println(std::cerr, "imsd: MT6293 IMS bearer released");
         return rc;
+    } catch (const imsd::mm::DiscoveryStopped&) {
+        return 0;
     } catch (const std::exception&) {
         // Never forward subscriber data or unfiltered modem errors.
         std::println(std::cerr, "imsd: MT6293 IMS session failed");

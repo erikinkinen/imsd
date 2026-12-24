@@ -13,12 +13,16 @@ namespace imsd::mtk_soc {
 class Session final : public imsd::Backend, public ManagedBearer {
 public:
     explicit Session(std::function<bool()> stopping);
-    void Start(bool gen93, bool transportOnly);
+    void Start(bool gen93, bool transportOnly, int waitFd = -1);
     bool Healthy() const override;
     bool Maintain(std::stop_token stop, const std::function<bool()>& onLink) override;
     bool Close() noexcept;
     void VerifyIdle() const { bearer_.VerifyIdle(); }
     const std::vector<std::string>& Servers() const override { return bearer_.servers; }
+    const std::string& ModemPath() const { return bearer_.ModemPath(); }
+    const std::string& ManagerOwner() const { return bearer_.ManagerOwner(); }
+    bool Pinned() const { return bearer_.CardPeer() != 0; }
+    bool CardCurrent() const { return bearer_.CardCurrent(); }
 
     std::string Interface() const override { return Device; }
     int MediaPort() const override { return Media::Port; }

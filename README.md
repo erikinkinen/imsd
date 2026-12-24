@@ -53,6 +53,19 @@ network from ModemManager and requests roaming permission for the IMS
 bearer only when the modem is already roaming. A change of operator or
 roaming status ends the session. ModemManager continues to handle SMS.
 
+For a modem that appears after service startup, run `imsd --wait-ready`
+with `IMSD_BACKEND=mtk-soc`. The process waits for ModemManager, an unlocked SIM,
+an idle registered LTE modem, the operator and the private card socket.
+It starts the normal connection automatically when eligible. An existing
+bearer object, even a disconnected one, keeps the service waiting.
+If the socket is bound but not yet listening, imsd retries the local
+connection after 200, 400 and 800 ms, then waits for another event.
+A refused USIM probe or bearer request ends the attempt. The session
+keeps the original ModemManager owner, modem, unlocked SIM and card peer.
+A lock or SIM replacement during creation prevents connection. Later
+changes fail the session health check. The original one-shot startup
+and diagnostic options are unchanged.
+
 The backend takes its local address and IPv6 proxies from the connected
 bearer. It ignores `DEV`, `LOCAL`, `PCSCF`, `PCSCF_DISCOVERED`, `RESUME`
 and `RTP_PORT`. It disables SIP and media dumps. Media peers must be unicast

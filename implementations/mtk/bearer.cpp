@@ -76,18 +76,20 @@ std::string ReadHandoff(const std::string& path) {
     return std::string(data, static_cast<std::size_t>(size));
 }
 
-void Bearer::RegisteredLTE(int state) const {
+mm::Value Bearer::RegisteredLTE(int state) const {
     mm::Check(!stopping_() && Owner() == owner_);
     auto modem = Properties(modem_, mm::Modem);
     CheckPlatform(modem);
+    if (!sim_.empty()) mm::Check(UnlockedSim(modem) == sim_);
     auto reg = Properties(modem_, mm::Gpp);
     mm::Check(g_variant_get_int32(mm::Field(modem, "State", "i").get()) == state &&
               mm::Number(modem, "AccessTechnologies") == (1u << 14) &&
               mm::RegisteredNetwork(reg) == network_);
+    return modem;
 }
 
-void Bearer::Idle() const {
-    RegisteredLTE(8); // registered
+mm::Value Bearer::Idle() const {
+    auto props = RegisteredLTE(8); // registered
     auto voice = Properties(modem_, mm::Voice);
     mm::Check(!mm::Flag(voice, "EmergencyOnly") && !g_variant_n_children(mm::Field(voice, "Calls", "ao").get()));
     auto list = Call(modem_.c_str(), mm::Modem, "ListBearers", nullptr, "(ao)");
@@ -99,6 +101,47 @@ void Bearer::Idle() const {
     }
     struct stat st{};
     mm::Check(lstat(files_.handoff.c_str(), &st) < 0 && errno == ENOENT && !stopping_());
+    return props;
+}
+
+void Bearer::Discover(int waitFd) {
+    mm::Discovery changes(bus_.get(), files_.handoff, Platform::CardSocket, waitFd);
+    unsigned refused{};
+    for (;;) {
+        if (stopping_()) throw mm::DiscoveryStopped{};
+        peer_ = 0;
+        sim_.clear();
+        if (changes.CardReady()) {
+            try {
+                SelectModem();
+                sim_ = UnlockedSim(Idle());
+                auto pid = Credential("GetConnectionUnixProcessID");
+                Idle();
+                mm::Check(pid && changes.CardReady() && Owner() == owner_ && !stopping_());
+                peer_ = pid;
+            } catch (const std::runtime_error&) {
+                // A missing service, interface, SIM or operator can
+                // become available independently during cold boot.
+            }
+        }
+        if (peer_) {
+            try {
+                mm::Check(probeCard_());
+                Idle();
+                mm::Check(Owner() == owner_ && !stopping_());
+                return;
+            } catch (const mm::CardPeerMissing& missing) {
+                // listen() has no inotify event after bind and chmod.
+                // Retry only that pre-send race, then await a real change.
+                if (missing.notListening && refused < 3) {
+                    changes.Wait(200u << refused++);
+                    continue;
+                }
+            }
+        }
+        refused = 0;
+        changes.Wait();
+    }
 }
 
 Handoff Bearer::CurrentHandoff() const {
@@ -111,6 +154,7 @@ Handoff Bearer::CurrentHandoff() const {
 
 void Bearer::Activate(bool gen) {
     auto connect = [&] {
+        if (peer_) RegisteredLTE(8);
         mm::Check(!stopping_() && Owner() == owner_);
         Call(path_.c_str(), mm::Session, "Connect", nullptr, "()", 190);
         mm::Check(!stopping_() && Owner() == owner_);
@@ -136,19 +180,44 @@ void Bearer::Activate(bool gen) {
     connect();
 }
 
-void Bearer::Connect(bool gen, bool transportOnly) {
+bool Bearer::CardCurrent() const {
+    if (!peer_ || path_.empty()) return false;
+    try {
+        return !stopping_() && Owner() == owner_ &&
+               UnlockedSim(Properties(modem_, mm::Modem)) == sim_ &&
+               !stopping_() && Owner() == owner_;
+    } catch (const std::runtime_error&) { return false; }
+}
+
+mm::Subscriber Bearer::Subscriber() const {
+    mm::Check(peer_ && !path_.empty());
+    auto modem = RegisteredLTE(11);
+    auto sim = Properties(sim_, mm::Sim);
+    mm::Subscriber info{mm::Text(sim, "Imsi"), mm::Text(sim, "OperatorIdentifier"), {}};
+    mm::Check(mm::Flag(sim, "Active") && mm::Digits(info.imsi) && mm::Digits(info.operatorId) &&
+              (info.operatorId.size() == 5 || info.operatorId.size() == 6) && CardCurrent());
+    const char* equipment{};
+    if (g_variant_lookup(modem.get(), "EquipmentIdentifier", "&s", &equipment))
+        info.equipment = equipment;
+    return info;
+}
+
+void Bearer::Connect(bool gen, bool transportOnly, int waitFd) {
     mm::Check(!bus_ && !stopping_());
     OpenBus(files_.connection);
-    owner_ = Owner();
-    mm::Check(g_dbus_is_unique_name(owner_.c_str()) && Credential("GetConnectionUnixUser") == geteuid());
-    FindModem();
     auto card = [&] { Idle(); mm::Check(probeCard_()); Idle(); };
-    if (gen || transportOnly) {
-        Idle();
-        management::Prepare(files_.md1, stopping_, card);
-        Idle();
-        if (transportOnly) return;
-    } else card();
+    if (waitFd >= 0) {
+        mm::Check(!gen && !transportOnly);
+        Discover(waitFd);
+    } else {
+        SelectModem();
+        if (gen || transportOnly) {
+            Idle();
+            management::Prepare(files_.md1, stopping_, card);
+            Idle();
+            if (transportOnly) return;
+        } else card();
+    }
     struct stat dir{};
     mm::Check(lstat(files_.dir.c_str(), &dir) == 0 && S_ISDIR(dir.st_mode) &&
               dir.st_uid == geteuid() && (dir.st_mode & 07777) == 0700);

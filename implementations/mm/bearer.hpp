@@ -13,6 +13,14 @@ inline constexpr char Gpp[] = "org.freedesktop.ModemManager1.Modem.Modem3gpp";
 inline constexpr char Voice[] = "org.freedesktop.ModemManager1.Modem.Voice";
 inline constexpr char Session[] = "org.freedesktop.ModemManager1.Bearer";
 
+// Only an interrupted, established --wait-ready session can ask the
+// service manager for a new discovery pass. Never replay a failed start.
+inline constexpr int Rediscover = 75;
+enum class Loss { None, Monitor, Bus };
+enum class Release { Clean, Vanished, Incomplete };
+
+bool MayRecover(bool waitReady, bool registered, bool held, bool stopping);
+
 void Check(bool ok);
 
 bool Digits(std::string_view value);
@@ -54,8 +62,10 @@ protected:
     Value Call(const char* path, const char* iface, const char* method, GVariant* args,
                const char* reply, int timeout = 5) const;
     std::string Owner() const;
+    bool HasOwner(const char* name) const;
     unsigned Credential(const char* method) const;
     Value Properties(const std::string& path, const char* iface) const;
+    Value ManagedObjects() const;
     void FindModem();
     static int State(const Value& modem);
     using Paths = std::set<std::string>;

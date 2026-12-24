@@ -9,6 +9,10 @@ import std;
 
 namespace imsd::mm {
 
+bool MayRecover(bool waitReady, bool registered, bool held, bool stopping) {
+    return waitReady && registered && !held && !stopping;
+}
+
 void Check(bool ok) {
     if (!ok) throw std::runtime_error("ModemManager IMS bearer unavailable");
 }
@@ -82,6 +86,12 @@ std::string Client::Owner() const {
     return g_variant_get_string(name.get(), nullptr);
 }
 
+bool Client::HasOwner(const char* name) const {
+    auto present = Call("/org/freedesktop/DBus", "org.freedesktop.DBus", "NameHasOwner",
+                        g_variant_new("(s)", name), "(b)");
+    return g_variant_get_boolean(present.get());
+}
+
 unsigned Client::Credential(const char* method) const {
     auto id = Call("/org/freedesktop/DBus", "org.freedesktop.DBus", method,
                    g_variant_new("(s)", owner_.c_str()), "(u)");
@@ -93,9 +103,13 @@ Value Client::Properties(const std::string& path, const char* iface) const {
                 g_variant_new("(s)", iface), "(a{sv})");
 }
 
+Value Client::ManagedObjects() const {
+    return Call(Root, "org.freedesktop.DBus.ObjectManager", "GetManagedObjects",
+                nullptr, "(a{oa{sa{sv}}})", 8);
+}
+
 void Client::FindModem() {
-    auto objects = Call(Root, "org.freedesktop.DBus.ObjectManager", "GetManagedObjects",
-                        nullptr, "(a{oa{sa{sv}}})", 8);
+    auto objects = ManagedObjects();
     GVariantIter iter;
     g_variant_iter_init(&iter, objects.get());
     const char* path;

@@ -117,6 +117,25 @@ std::string ReadHandoff(const std::string& path) {
     return std::string(data, static_cast<std::size_t>(size));
 }
 
+bool Bearer::HandoffGone() const noexcept {
+    struct stat st{};
+    return lstat(files_.handoff.c_str(), &st) < 0 && errno == ENOENT;
+}
+
+bool Bearer::RemovedWithModem() const noexcept {
+    try {
+        auto objects = ManagedObjects();
+        mm::Value modem(g_variant_lookup_value(objects.get(), modem_.c_str(), nullptr), g_variant_unref);
+        if (modem) return false;
+        auto xml = Call(path_.c_str(), "org.freedesktop.DBus.Introspectable", "Introspect", nullptr, "(s)");
+        std::unique_ptr<GDBusNodeInfo, decltype(&g_dbus_node_info_unref)> node(
+            g_dbus_node_info_new_for_xml(g_variant_get_string(xml.get(), nullptr), nullptr),
+            g_dbus_node_info_unref);
+        return node && !(node->interfaces && node->interfaces[0]) &&
+               !(node->nodes && node->nodes[0]) && HandoffGone();
+    } catch (...) { return false; }
+}
+
 mm::Value Bearer::Registered(bool imsConnected, bool* needsAttach) const {
     mm::Check(!stopping_() && Owner() == owner_);
     auto modem = Properties(modem_, mm::Modem);
@@ -163,8 +182,7 @@ mm::Value Bearer::Idle(bool* needsAttach, Paths* existing) const {
         if (InternetConnected(Properties(path, mm::Session))) ++active;
     }
     mm::Check(active == unsigned(State(props) == 11));
-    struct stat st{};
-    mm::Check(lstat(files_.handoff.c_str(), &st) < 0 && errno == ENOENT && !stopping_() && Owner() == owner_);
+    mm::Check(HandoffGone() && !stopping_() && Owner() == owner_);
     if (existing) *existing = std::move(paths);
     return props;
 }
@@ -352,8 +370,24 @@ void Bearer::VerifyIdle() const {
     Idle();
 }
 
-bool Bearer::Close() noexcept {
-    if (path_.empty()) return true;
+bool Bearer::Interrupted(mm::Loss loss) const noexcept {
+    if (loss == mm::Loss::None || path_.empty()) return false;
+    return loss == mm::Loss::Monitor || g_dbus_connection_is_closed(bus_.get());
+}
+
+mm::Release Bearer::Release(bool rediscover) noexcept {
+    if (path_.empty()) return mm::Release::Clean;
+    if (rediscover) {
+        // A vanished unique owner cannot release its path. Never try
+        // the replacement, even if it exports the same object number.
+        try {
+            if (g_dbus_connection_is_closed(bus_.get()) || !HasOwner(owner_.c_str()) ||
+                !Bearers().contains(path_)) {
+                path_.clear();
+                return HandoffGone() ? mm::Release::Vanished : mm::Release::Incomplete;
+            }
+        } catch (...) {} // still try the pinned path
+    }
     bool ok = true;
     try {
         auto own = Properties(path_, mm::Session);
@@ -370,8 +404,11 @@ bool Bearer::Close() noexcept {
         Call(modem_.c_str(), mm::Modem, "DeleteBearer", g_variant_new("(o)", path_.c_str()), "()", 30);
         mm::Check(!Bearers().contains(path_));
     } catch (...) { ok = false; }
+    bool removed = rediscover && !ok && RemovedWithModem();
     path_.clear();
-    return ok;
+    if (removed) return mm::Release::Vanished;
+    if (!ok || (rediscover && !HandoffGone())) return mm::Release::Incomplete;
+    return mm::Release::Clean;
 }
 
 } // namespace imsd::mtk_soc

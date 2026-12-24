@@ -1035,6 +1035,9 @@ StatusSnapshot StatusSnap;                    // main thread only
 GMainLoop* MainLoop = nullptr;
 bool FatalExit = false;   // set by an engine-fatal event: main() exits non-zero so systemd restarts us
 
+using imsd::mm::Loss;
+Loss BackendLoss = Loss::None;   // main thread only
+
 std::int64_t NowEpoch() {
     return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
 }
@@ -1672,6 +1675,12 @@ public:
         cmds_.push_back({Cmd::Kind::Dial, uni, number});
         return uni;
     }
+    // Called after the engine thread joins. Never discard an existing
+    // refusal schedule or Retry-After by acquiring a different address.
+    bool MayRecover(bool waitReady, bool stopping) const {
+        return imsd::mm::MayRecover(waitReady, registered_, recovery_.Holds(Boot()).Any(), stopping);
+    }
+
     void HangUp(const std::string& uni) {
         std::scoped_lock g(cmdLock_);
         cmds_.push_back({Cmd::Kind::HangUp, uni, {}});
@@ -4221,7 +4230,11 @@ void OnBusAcquired(GDBusConnection* conn, const gchar*, gpointer) {
     Log(std::format("object registered at {}", ObjPath));
 }
 
+static_assert(std::atomic<bool>::is_always_lock_free);
+std::atomic<bool> PendingStop{false};
+
 gboolean OnTerm(gpointer loop) {
+    PendingStop.store(true);
     Log("SIGTERM — stopping engine (SA kept)");
     if (TheEngine) TheEngine->Stop();
     g_timeout_add_seconds(2, [](gpointer l) -> gboolean {
@@ -4231,14 +4244,12 @@ gboolean OnTerm(gpointer loop) {
 
 // Bearer activation runs before the GLib main loop. Remember termination
 // even while a bounded ModemManager operation is in flight.
-static_assert(std::atomic<bool>::is_always_lock_free);
-std::atomic<bool> PendingStop{false};
 void RequestStop(int) {
     PendingStop.store(true);
     imsd::mm::DiscoveryWake::Notify();
 }
 
-int RunDaemon(bool session, imsd::Backend& backend) {
+int RunDaemon(bool session, imsd::Backend& backend, bool waitReady = false) {
     auto* bearer = backend.Managed();
     // The bring-up found nothing to do (IMSD_IDLE= in /run/imsd.env — the
     // script's arms: no SIM, a refused ims PDN): say so and
@@ -4301,6 +4312,7 @@ int RunDaemon(bool session, imsd::Backend& backend) {
         [](GDBusConnection*, const gchar* name, gpointer) { Log(std::format("owning {}", name)); },
         [](GDBusConnection*, const gchar* name, gpointer lp) {
             Log(std::format("lost {} — exiting", name));
+            BackendLoss = Loss::Bus;
             g_main_loop_quit(static_cast<GMainLoop*>(lp));
         },
         MainLoop, nullptr);
@@ -4323,6 +4335,7 @@ int RunDaemon(bool session, imsd::Backend& backend) {
                 if (!healthy) {
                     g_idle_add([](gpointer) -> gboolean {
                         std::println(std::cerr, "imsd: IMS bearer or link lost");
+                        BackendLoss = Loss::Monitor;
                         FatalExit = true;
                         g_main_loop_quit(MainLoop);
                         return G_SOURCE_REMOVE;
@@ -4349,6 +4362,11 @@ int RunDaemon(bool session, imsd::Backend& backend) {
     if (started) {
         Log(std::format("starting on the {} bus", session ? "session" : "system"));
         g_main_loop_run(MainLoop);
+        if (bearer) {
+            // GLib no longer dispatches termination signals during teardown.
+            signal(SIGTERM, RequestStop);
+            signal(SIGINT, RequestStop);
+        }
         engine.Stop();
     }
     monitor.request_stop();
@@ -4357,6 +4375,10 @@ int RunDaemon(bool session, imsd::Backend& backend) {
     bool clean = engine.ReleasePdn();
     g_bus_unown_name(owner);
     g_main_loop_unref(MainLoop);
+    if (bearer && started && clean && PendingStop.load()) return 0;
+    if (bearer && started && clean && engine.MayRecover(waitReady, PendingStop.load()) &&
+        bearer->Interrupted(BackendLoss))
+        return imsd::mm::Rediscover;
     return FatalExit || !started || !clean ? 1 : 0;
 }
 
@@ -4422,13 +4444,20 @@ int main(int argc, char** argv) {
             pdn.Start(false, false, wake.Get(), autoAttach == "1");
         } else pdn.Start(gen93 || transport, transport);
         if (!transport) std::println(std::cerr, "imsd: MT6293 IMS bearer ready");
-        int rc = (check || transport) ? 0 : RunDaemon(false, pdn);
-        if (!pdn.Close()) {
+        int rc = (check || transport) ? 0 : RunDaemon(false, pdn, waitReady);
+        auto release = pdn.Release(rc == imsd::mm::Rediscover);
+        if (release == imsd::mm::Release::Incomplete) {
             std::println(std::cerr, "imsd: IMS bearer cleanup incomplete");
             return 1;
         }
         if (check) pdn.VerifyIdle();
-        if (!transport) std::println(std::cerr, "imsd: MT6293 IMS bearer released");
+        if (release == imsd::mm::Release::Vanished)
+            std::println(std::cerr, "imsd: original MT6293 IMS bearer unreachable");
+        else if (!transport) std::println(std::cerr, "imsd: MT6293 IMS bearer released");
+        if (rc == imsd::mm::Rediscover) {
+            if (PendingStop.load()) return 0;
+            std::println(std::cerr, "imsd: MT6293 IMS rediscovery requested");
+        }
         return rc;
     } catch (const imsd::mm::DiscoveryStopped&) {
         return 0;

@@ -54,9 +54,10 @@ bool Session::Maintain(std::stop_token stop, const std::function<bool()>& onLink
     return result != Link::Maintenance::Lost;
 }
 
-bool Session::Close() noexcept {
+mm::Release Session::Release(bool rediscover) noexcept {
     bool clean = network.Close();
-    return bearer_.Close() && clean;
+    auto result = bearer_.Release(rediscover);
+    return clean ? result : mm::Release::Incomplete;
 }
 
 Subscription Session::Subscriber() const {

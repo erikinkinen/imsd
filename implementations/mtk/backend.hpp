@@ -16,8 +16,9 @@ public:
     void Start(bool gen93, bool transportOnly, int waitFd = -1, bool autoAttach = false);
     bool Healthy() const override;
     bool Maintain(std::stop_token stop, const std::function<bool()>& onLink) override;
-    bool Close() noexcept;
+    mm::Release Release(bool rediscover) noexcept;
     void VerifyIdle() const { bearer_.VerifyIdle(); }
+    bool Interrupted(mm::Loss loss) const noexcept override { return bearer_.Interrupted(loss); }
     const std::vector<std::string>& Servers() const override { return bearer_.servers; }
     const std::string& ModemPath() const { return bearer_.ModemPath(); }
     const std::string& ManagerOwner() const { return bearer_.ManagerOwner(); }

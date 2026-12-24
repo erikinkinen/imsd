@@ -162,10 +162,11 @@ struct Mock {
     std::atomic<const char*> operatorCode{"00101"};
     std::atomic<unsigned> registration{1};
     bool allowRoaming{};
-    std::atomic<bool> refuse{}, changeOwner{}, malformed{};
+    std::atomic<bool> refuse{}, changeOwner{}, malformed{}, stale{};
 
     std::atomic<unsigned> reads{}, lists{}, blockAt{};
     std::atomic<bool> missing{}, noSim{}, locked{}, occupied{}, wrongDriver{};
+    std::atomic<bool> failInventory{}, failAccess{}, removeAfterList{}, failIntrospection{};
     std::atomic<bool> swapped{}, swapOnCreate{}, lockOnCreate{}, swapOnRead{};
     std::atomic<unsigned> simReads{};
     std::atomic<Data> data{Data::Missing}, other{Data::Missing};
@@ -195,6 +196,10 @@ struct Mock {
     static GDBusMessage* Dispatch(GDBusConnection* bus, GDBusMessage* message, gboolean incoming, gpointer user) {
         if (!incoming || g_dbus_message_get_message_type(message) != G_DBUS_MESSAGE_TYPE_METHOD_CALL) return message;
         auto& self = *static_cast<Mock*>(user);
+        // Let GDBus itself handle the absent paths, including Introspect.
+        auto path = std::string_view(g_dbus_message_get_path(message));
+        if (self.missing && (path == Modem || (path == Path && !self.created && !self.failIntrospection)))
+            return message;
         GDBusMessage* answer = nullptr;
         try {
             auto result = self.Reply(message);
@@ -222,9 +227,16 @@ struct Mock {
               "operation escaped pinned owner");
         if (method == "GetManagedObjects") {
             ++reads;
+            if (failInventory) return nullptr;
             if (missing) return g_variant_new_parsed("(@a{oa{sa{sv}}} {},)");
             return g_variant_new_parsed("({%o: {%s: @a{sv} {}}},)", Modem, mm::Modem);
         }
+        if (method == "Introspect") {
+            Check(path == Path && missing, "unexpected introspection");
+            if (failIntrospection) return nullptr;
+            return g_variant_new("(s)", "<node><interface name='org.freedesktop.ModemManager1.Bearer'/></node>");
+        }
+        if (failAccess && (path == Modem || path == Path)) return nullptr;
         if (method == "GetAll") {
             const char* iface;
             g_variant_get(args, "(&s)", &iface);
@@ -271,6 +283,11 @@ struct Mock {
             if (created || occupied) g_variant_builder_add(&list, "o", Path);
             if (other != Data::Missing) g_variant_builder_add(&list, "o", Other);
             if (duplicate) g_variant_builder_add(&list, "o", Internet);
+            if (removeAfterList) {
+                created = connected = false;
+                missing = true;
+                std::filesystem::remove(files.Path("imsd.env"));
+            }
             return g_variant_new("(ao)", &list);
         }
         if (method == "SetPacketServiceState") {
@@ -317,7 +334,7 @@ struct Mock {
         if (start) Check(!std::filesystem::exists(files.Path("at-bearer")), "marker leaked");
         if (method == "Disconnect") {
             Check(connected && path == Path, "disconnect");
-            std::filesystem::remove(files.Path("imsd.env"));
+            if (!stale) std::filesystem::remove(files.Path("imsd.env"));
             connected = false;
             ++stop;
             return g_variant_new("()");
@@ -537,7 +554,103 @@ void PeerDiscovery() {
     std::puts("PASS discovery with Internet, bearer-only wakeup and packet attachment only with idle data");
 }
 
+void ModemRemovalTests() {
+    // Radio power-off can remove the modem before imsd releases its
+    // bearer while the same ModemManager process still owns the name.
+    for (std::string_view kind : {"removed", "after-list", "stale", "orphan", "unknown", "unreadable",
+                                  "no-introspection", "stop"}) {
+        Mock mock(true);
+        Own(mock, true);
+        link::Fd listener(socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0));
+        Socket(mock, listener.fd);
+        mm::DiscoveryWake wake;
+        Bearer bearer([] { return false; }, [] { return true; }, mock.Runtime());
+        bearer.Connect(false, false, wake.Get(), true);
+        Check(bearer.Healthy(), "established session before radio loss");
+        mock.nonLte = true;
+        Check(!bearer.Healthy() && bearer.Interrupted(mm::Loss::Monitor), "lost radio");
+        if (kind == "after-list") {
+            mock.removeAfterList = true;
+        } else {
+            mock.missing = kind != "unreadable";
+            mock.failAccess = kind == "unreadable" || kind == "no-introspection";
+            mock.created = kind == "orphan";
+            mock.connected = false;
+            mock.failInventory = kind == "unknown";
+            mock.failIntrospection = kind == "no-introspection";
+            if (kind != "stale") std::filesystem::remove(mock.files.Path("imsd.env"));
+        }
+        auto result = bearer.Release(kind != "stop");
+        if (kind == "removed" || kind == "after-list")
+            Check(result == mm::Release::Vanished, "removed modem prevented rediscovery");
+        else
+            Check(result == mm::Release::Incomplete, "unverified modem removal accepted");
+        Check(!mock.stop && !mock.remove && !mock.bad && bearer.Close(), "unexpected teardown");
+    }
+    std::puts("PASS modem removal before or during release, stale handoff, orphan and failed reads");
+}
+
+void RecoveryTests() {
+    Check(mm::MayRecover(true, true, false, false) && mm::Rediscover == 75, "established session");
+    Check(!mm::MayRecover(false, true, false, false) && !mm::MayRecover(true, false, false, false) &&
+          !mm::MayRecover(true, true, true, false) && !mm::MayRecover(true, true, false, true),
+          "one shot, failed registration, hold or explicit stop");
+    auto running = [] { return false; };
+    for (std::string_view kind : {"link", "gone", "swap", "owner", "bus", "stale", "leftover", "foreign", "leak"}) {
+        Mock old(true), next(true);
+        Own(old, true);
+        old.data = next.data = Data::Active;
+        link::Fd listener(socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0));
+        Socket(old, listener.fd);
+        mm::DiscoveryWake wake;
+        Bearer bearer(running, [] { return true; }, old.Runtime());
+        bearer.Connect(false, false, wake.Get(), true);
+        Check(bearer.Healthy() && !bearer.Interrupted(mm::Loss::None) &&
+              !bearer.Interrupted(mm::Loss::Bus),
+              "healthy owner");
+        auto expected = mm::Release::Clean;
+        bool cleanup = true;
+        if (kind == "link") {
+            old.nonLte = true;
+            Check(!bearer.Healthy() && bearer.Interrupted(mm::Loss::Monitor), "radio loss");
+        } else if (kind == "gone") {
+            old.created = old.connected = false;
+            std::filesystem::remove(old.files.Path("imsd.env"));
+            Check(!bearer.Healthy(), "disappeared bearer");
+            expected = mm::Release::Vanished;
+            cleanup = false;
+        } else if (kind == "swap" || kind == "owner") {
+            Own(next, true, true);
+            if (kind == "owner") {
+                Check(g_dbus_connection_close_sync(old.server.get(), nullptr, nullptr), "retire owner");
+                std::filesystem::remove(old.files.Path("imsd.env"));
+                expected = mm::Release::Vanished;
+                cleanup = false;
+            } else Own(old, false);
+            Check(!bearer.Healthy() && bearer.Interrupted(mm::Loss::Monitor), "owner replacement");
+        } else if (kind == "bus" || kind == "stale") {
+            Check(g_dbus_connection_close_sync(old.client.get(), nullptr, nullptr), "close bus");
+            if (kind == "bus") std::filesystem::remove(old.files.Path("imsd.env"));
+            Check(!bearer.Healthy() && bearer.Interrupted(mm::Loss::Bus), "closed bus");
+            expected = kind == "bus" ? mm::Release::Vanished : mm::Release::Incomplete;
+            cleanup = false;
+        } else {
+            old.replace = kind == "foreign";
+            old.leak = kind == "leak";
+            old.stale = kind == "leftover";
+            expected = mm::Release::Incomplete;
+            cleanup = kind != "foreign";
+        }
+        Check(bearer.Release(true) == expected && bearer.Close() && old.stop == unsigned(cleanup) &&
+              old.remove == unsigned(cleanup) && !old.bad && !next.bad && !next.stop && !next.remove &&
+              !next.create && old.data == Data::Active && next.data == Data::Active, "isolated recovery");
+    }
+    std::puts("PASS MT6293 recovery eligibility, radio loss, owner and bus loss, stale handoff and unsafe rollback");
+}
+
 void DiscoveryTests() {
+    RecoveryTests();
+    ModemRemovalTests();
     AttachmentTests();
     PeerDiscovery();
     mm::DiscoveryWake wake;

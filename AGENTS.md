@@ -1503,6 +1503,10 @@ The same private bus tests cover opt-in packet attachment, missing or
 unsupported SIMs, rejected requests, LTE mode selection, property bursts
 and changes of owner or SIM while a request is outstanding.
 
+The same discovery suite interrupts active sessions with Internet up.
+It verifies the restart decision, pinned cleanup, replaced and closed
+owner connections, bus loss, a stale handoff and a reused bearer path.
+
 The following modes access hardware. As root, `imsd --check-usim` probes
 the plugin without sending an AKA challenge. The other modes require the
 MediaTek SoC settings in the README and a root-owned 0700 runtime directory.
@@ -2432,6 +2436,16 @@ re-registration. During rollback or shutdown, verify the IMS profile
 again before Disconnect and DeleteBearer, then check that the path is
 gone. Never disconnect a different bearer or issue a global disconnect.
 
+With `--wait-ready`, exit 75 requests a new discovery pass after an
+active session loses the monitored bearer or link, the pinned manager
+or the bus. Check
+registration and network holds after the engine thread joins. Explicit
+termination, refused activation and failed cleanup never request a pass.
+If the old unique owner has gone, the bus is closed or the bearer has
+already disappeared, verify that the handoff is absent. This cannot prove
+the remote context is gone. The next discovery must reject stale IMS
+objects just as on first start. Never direct teardown to a new owner.
+
 With `--wait-ready`, the daemon holds the runtime lock while waiting.
 With `MT6293_AUTO_ATTACH=1`, a registered, detached modem with no
 active data connection that allows LTE may pass the initial checks
@@ -2549,6 +2563,9 @@ with the old lease still valid. Expiry reports `IMS bearer or link lost`.
 Failures report `MT6293 IMS session failed`, `IMS bearer or link lost`,
 `IMS engine stopped with an error`, `cannot establish IMS media route`,
 `IMS media or IPsec cleanup incomplete` or `IMS bearer cleanup incomplete`.
+`original MT6293 IMS bearer unreachable` means the pinned path could no
+longer be addressed and its handoff was gone. `MT6293 IMS rediscovery
+requested` identifies exit 75 for service managers configured to retry it.
 The private registration file in §7.7 records the SIP milestones.
 With media policy enabled, look for `INVITE response <code>` (the current
 outgoing transaction only), `negotiated codec <name>`, `invalid media answer`,

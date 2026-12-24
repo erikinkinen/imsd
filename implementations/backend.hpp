@@ -21,6 +21,8 @@ struct MediaLaunch {
     int policy = -1;
 };
 
+namespace mm { enum class Loss; }
+
 // A managed session keeps its address, proxy list and selected modem
 // valid for the lifetime of the engine. A preconfigured link has no owner here.
 class ManagedBearer {
@@ -30,6 +32,7 @@ public:
     virtual const std::vector<std::string>& Servers() const = 0;
     virtual bool Healthy() const = 0;
     virtual bool Maintain(std::stop_token stop, const std::function<bool()>& onLink) = 0;
+    virtual bool Interrupted(mm::Loss loss) const noexcept = 0;
 };
 
 class Backend {

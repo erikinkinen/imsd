@@ -35,6 +35,14 @@ class Bearer : private mm::Client {
     std::function<bool()> stopping_, probeCard_;
     Runtime files_;
 
+    bool HandoffGone() const noexcept;
+
+    // Radio power-off can unexport the modem during release without
+    // changing the manager's unique name. MM exports bearers separately
+    // from ObjectManager. Require GDBus's empty node for the old path,
+    // since GetAll can return UnknownMethod even on an exported object.
+    bool RemovedWithModem() const noexcept;
+
     mm::Value Registered(bool imsConnected, bool* needsAttach = nullptr) const;
 
     // Before Connect the only active bearer can be a verified Internet
@@ -79,7 +87,11 @@ public:
 
     void VerifyIdle() const;
 
-    bool Close() noexcept;
+    bool Interrupted(mm::Loss loss) const noexcept;
+
+    bool Close() noexcept { return Release(false) == mm::Release::Clean; }
+
+    mm::Release Release(bool rediscover) noexcept;
 };
 
 } // namespace imsd::mtk_soc

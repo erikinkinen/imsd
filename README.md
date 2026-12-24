@@ -65,6 +65,19 @@ A lock or SIM replacement during creation prevents connection. Later
 changes fail the session health check. The original one-shot startup
 and diagnostic options are unchanged.
 
+An interrupted registration under `--wait-ready` can request another
+discovery pass with exit status 75. This requires an active registration
+without a pending network hold, successful local cleanup and removal of
+the original handoff. If radio power-off removes the modem while the
+manager is running, imsd checks the original manager for the modem and
+the separately exported bearer. Both paths must be gone for this
+recovery case. After loss of the manager or bus, the next pass must
+still verify that no IMS bearer is present. For bounded recovery,
+set `Restart=no`, `RestartForceExitStatus=75` and `RestartSec=15s` under
+`[Service]`, with `StartLimitIntervalSec=5min` and `StartLimitBurst=3`
+under `[Unit]`. This leaves a failed initial activation or a deliberate
+stop alone. The SIP engine keeps its existing refusal and delay policy.
+
 Some modems stay on circuit-switched service until a client requests
 packet attachment. With `--wait-ready`, set `MT6293_AUTO_ATTACH=1` to
 let imsd request attachment from ModemManager after the idle checks

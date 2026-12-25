@@ -75,8 +75,8 @@ extern "C" Configuration CrafterBuildProject(std::span<const std::string_view> a
     //   daemon (default) — imsd, the control-plane daemon (GDBus + engine),
     //                      and the unit tests, which link imsd-core.
     //   media            — imsd-media, the standalone RTP/AMR-WB data plane
-    //                      the daemon spawns per call (pure std + POSIX, no
-    //                      core, no GLib). Built with `-- --product=media`.
+    //                      the daemon spawns per call (PipeWire, no core,
+    //                      no GLib). Built with `-- --product=media`.
     //   pcscf            — imsd-pcscf, the P-CSCF reader ims-pdn-up.sh runs
     //                      once the ims PDN is up: one QMI WDS client over a
     //                      raw QRTR socket (pure std + POSIX, links the core
@@ -96,13 +96,24 @@ extern "C" Configuration CrafterBuildProject(std::span<const std::string_view> a
         media.type = ConfigurationType::Executable;
         {
             std::array<fs::path, 0> ifaces = {};
-            std::array<fs::path, 2> impls = {
+            std::array<fs::path, 3> impls = {
                 "implementations/media",
+                "implementations/audio/pipewire",
                 "implementations/mtk/policy",
             };
             media.GetInterfacesAndImplementations(ifaces, impls);
         }
         media.compileFlags.push_back("-Iimplementations");
+        if (media.sysroot.empty()) {
+            for (std::string& flag : PkgConfig("--cflags libpipewire-0.3"))
+                if (flag.starts_with("-I") || flag.starts_with("-D")) media.compileFlags.push_back(std::move(flag));
+            for (std::string& flag : PkgConfig("--libs-only-L libpipewire-0.3"))
+                media.linkFlags.push_back(std::move(flag));
+        } else {
+            media.compileFlags.push_back("-I=/usr/include/pipewire-0.3");
+            media.compileFlags.push_back("-I=/usr/include/spa-0.2");
+        }
+        media.linkFlags.push_back("-lpipewire-0.3");
         media.linkFlags.push_back("-ldl");       // dlopen the AMR-WB codecs
         media.linkFlags.push_back("-lpthread");  // std::jthread playout/mic
         return media;

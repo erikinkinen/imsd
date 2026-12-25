@@ -17,9 +17,9 @@ pkgdesc="Userspace IMS/VoLTE daemon for mainline Linux phones"
 url="https://forgejo.catcrafts.net/Catcrafts/imsd"
 arch="aarch64"
 license="GPL-3.0-only"
-# the media leg dlopen's the AMR-WB codecs; pw-record/pw-play drive PipeWire;
+# the media leg loads the AMR-WB codecs and links to PipeWire directly
 # polkit answers the daemon's call-control and messaging checks (ImsdBus)
-depends="modemmanager libc++ opencore-amr vo-amrwbenc pipewire-tools polkit"
+depends="modemmanager libc++ opencore-amr vo-amrwbenc so:libpipewire-0.3.so.0 polkit"
 # versioned provides = imsd satisfies soc-qcom-modem's 81voltd dependency AND
 # excludes the real package: 81voltd serves the modem's own ims-PDN requests,
 # which races imsd for the PDN and flaps it with a new prefix every ~2.5 min

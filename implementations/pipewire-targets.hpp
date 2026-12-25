@@ -25,14 +25,6 @@ struct PipeWireTargets {
         return name(source) && name(sink) && name(remote) && source != "0" && sink != "0";
     }
 
-    void Append(std::vector<std::string>& argv, bool play) const {
-        if (!remote.empty()) argv.insert(argv.end(), {"--remote", remote});
-        const auto& target = play ? sink : source;
-        if (!target.empty()) {
-            argv.insert(argv.end(), {"--properties", "node.dont-fallback=true node.dont-reconnect=true node.dont-move=true",
-                                     "--target", target});
-        }
-    }
 };
 
 } // namespace imsd

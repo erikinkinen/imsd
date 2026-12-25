@@ -26,7 +26,7 @@ ARCH=aarch64
 # with it, it did. linux-headers is in it for <linux/qrtr.h>, which
 # imsd-pcscf's QRTR socket needs (the sysroot had it only as another
 # package's dependency before).
-PKGS="musl-dev libc++ libc++-dev llvm-runtimes glib-dev compiler-rt llvm-libunwind-dev gcc linux-headers"
+PKGS="musl-dev libc++ libc++-dev llvm-runtimes glib-dev pipewire-dev compiler-rt llvm-libunwind-dev gcc linux-headers"
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT

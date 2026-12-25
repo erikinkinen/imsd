@@ -20,9 +20,9 @@ for NB) so the binary has no link-time dependency on them; G.711 is a table.
 
 Binds the advertised local RTP port, sends uplink frames toward the media
 gateway, captures the downlink, and — with PLAY=1 — reconstructs the media
-clock from RTP timestamps so pw-play stays real-time-paced through far-end
+clock from RTP timestamps so playback stays real-time-paced through far-end
 DTX silence (every missing 20 ms slot is decoded as a NO_DATA frame for
-CNG/PLC; zeros for G.711). MIC=1 feeds live pw-record audio through the
+CNG/PLC; zeros for G.711). MIC=1 feeds live PipeWire audio through the
 encoder.
 
 DTMF goes out as RFC 4733 telephone-event packets at the payload type the
@@ -48,7 +48,7 @@ IMSD_AUDIO_SOURCE IMSD_AUDIO_SINK IMSD_AUDIO_REMOTE
 daemon sets it from the negotiated SDP — 1 is the default/legacy behavior.
 AMR_MODE is the encoder mode of whichever AMR codec is active; default 2
 for AMR-WB (12.65 kbit/s), 7 for AMR (12.2 kbit/s). MIC_SRC=<file> feeds
-raw s16 PCM at the codec rate through the encoder instead of pw-record,
+raw s16 PCM at the codec rate through the encoder instead of PipeWire,
 paced in real time; PCM_DUMP=1 writes the decoded downlink to <out-base>.pcm
 — both are test seams for driving the leg against a synthetic RTP peer
 with no PipeWire and no network.)
@@ -65,19 +65,18 @@ capture, or .stats sidecar is used on this path.
 #include <limits.h>
 #include <netinet/in.h>
 #include <poll.h>
-#include <pwd.h>
 #include <signal.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/un.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
 import std;
 
 #include "pipewire-targets.hpp"
+#include "audio/pipewire.hpp"
 #include "mtk/policy.hpp"
 
 namespace {
@@ -466,93 +465,7 @@ bool ConnectedRtp(int fd) {
            !IN6_IS_ADDR_V4MAPPED(&peer.sin6_addr) && ntohs(peer.sin6_port) >= 1024;
 }
 
-// The desktop session whose PipeWire instance carries call audio, resolved
-// ONCE and thread-safely: getpwnam() hands out one static buffer, and the
-// mic and playout threads spawn their pw helpers at the same instant — the
-// race sent both into /run/user/0, where no PipeWire session lives, and a
-// call was answered into static (dev phone, 2026-09-08 20:01: tx_mic=0
-// rx_played=0 qdrop=883). AUDIO_USER names the account: imsd sets it per
-// call from logind's seat0 session (or its own AUDIO_USER), and sets it
-// empty when nobody is logged in. The packaged default used to be
-// postmarketOS's account name `user`: a unit whose account was called
-// otherwise got no audio and no message (alyx report 14, 2026-09-20).
-// That default stays for a caller that does not set the variable at all —
-// an imsd older than 0.3.10, still running while an upgrade replaces this
-// binary, or a hand run — so its calls keep their audio.
-// Logged per call so a journal shows which session the helpers were aimed at.
-struct AudioSession { uid_t uid = 0; std::string name; };
-
-const AudioSession& Session(bool privateSession = false) {
-    static std::once_flag once;
-    static AudioSession s;
-    std::call_once(once, [privateSession] {
-        passwd pw{};
-        passwd* res = nullptr;
-        char buf[4096];
-        const char* given = std::getenv("AUDIO_USER");
-        std::string want = given ? given : "user";
-        if (!given && !privateSession) std::println(std::cerr, "imsd-media: no AUDIO_USER in the environment (a caller older than 0.3.10, or a hand run); trying the account `user`");
-        if (want.empty()) {
-            if (!privateSession) std::println(std::cerr, "imsd-media: AUDIO_USER empty (no session to aim at); the helpers run as uid 0 (no audio)");
-        }
-        else if (getpwnam_r(want.c_str(), &pw, buf, sizeof buf, &res) == 0 && res) { s.uid = res->pw_uid; s.name = want; }
-        else if (!privateSession)
-            std::println(std::cerr, "imsd-media: AUDIO_USER '{}' is not an account; the helpers run as uid 0 (no audio)", want);
-        if (!privateSession) std::println(std::cerr, "imsd-media: audio session: {} -> /run/user/{}", s.name.empty() ? std::string("(none)") : s.name, s.uid);
-    });
-    return s;
-}
-
-// Spawn pw-record/pw-play in the desktop session's PipeWire instance (sudo -u
-// when run as root; as ourselves when there is no session to aim at).
-// `toChild` true = we write the child's stdin (pw-play); false = we read its
-// stdout (pw-record). Returns {pid, fd}.
-struct Child { pid_t pid = -1; int fd = -1; };
-Child SpawnPw(bool play, bool toChild, int rate, const imsd::PipeWireTargets& targets) {
-    int pipefd[2];
-    // The two workers start concurrently. Never leave a copy of the
-    // other's pipe in a helper, or it can keep a disconnected route alive.
-    if (pipe2(pipefd, O_CLOEXEC) != 0) return {};
-    std::vector<std::string> argv;
-    if (geteuid() == 0) {
-        const AudioSession& session = Session();
-        if (!session.name.empty())
-            argv = {"sudo", "-u", session.name, "env",
-                    std::format("XDG_RUNTIME_DIR=/run/user/{}", session.uid)};
-    }
-    const char* tool = play ? "pw-play" : "pw-record";
-    const char* lat = play ? "40ms" : "20ms";
-    std::string rateStr = std::to_string(rate);
-    for (const char* a : {tool, "--raw", "--rate", rateStr.c_str(), "--channels", "1", "--format", "s16", "--latency", lat})
-        argv.emplace_back(a);
-    targets.Append(argv, play);
-    argv.emplace_back("-");
-    pid_t pid = fork();
-    if (pid == 0) {
-        if (toChild) { dup2(pipefd[0], STDIN_FILENO); }
-        else { dup2(pipefd[1], STDOUT_FILENO); }
-        close(pipefd[0]); close(pipefd[1]);
-        int devnull = open("/dev/null", O_RDWR);
-        if (devnull >= 0) {
-            dup2(devnull, STDERR_FILENO);
-            // our stdin is the daemon's control pipe: not pw-record's to hold
-            if (!toChild) dup2(devnull, STDIN_FILENO);
-            close(devnull);
-        }
-        std::vector<char*> cargv;
-        for (auto& s : argv) cargv.push_back(const_cast<char*>(s.c_str()));
-        cargv.push_back(nullptr);
-        execvp(cargv[0], cargv.data());
-        _exit(127);
-    }
-    if (pid < 0) { close(pipefd[0]); close(pipefd[1]); return {}; }
-    if (toChild) { close(pipefd[0]); return {pid, pipefd[1]}; }
-    close(pipefd[1]);
-    return {pid, pipefd[0]};
-}
-
-// A target can disappear while a call is active. The worker must still
-// be able to stop when the policy owner revokes the negotiated flow.
+// A file used as a synthetic microphone must also stop on hangup.
 bool PipeReady(int fd, short events, const std::atomic<bool>& stop) {
     pollfd p{fd, events, 0};
     while (!stop.load()) {
@@ -762,8 +675,8 @@ Depay(Codec c, std::span<const std::uint8_t> pl, bool octetAlign) {
 // G.711 one frame of digital zero.
 std::vector<std::uint8_t> SilenceFrame(Codec c, int ft, bool octetAlign) {
     if (!IsAmr(c)) return std::vector<std::uint8_t>(static_cast<std::size_t>(FrameSamples(c)), G711Zero(c));
-    std::vector<std::uint8_t> f = {static_cast<std::uint8_t>((ft << 3) | 0x04)};
-    f.resize(1 + static_cast<std::size_t>(AmrBytes(c, ft)), 0);
+    std::vector<std::uint8_t> f(1 + static_cast<std::size_t>(AmrBytes(c, ft)), 0);
+    f[0] = static_cast<std::uint8_t>((ft << 3) | 0x04);
     return PayloadFromFrame(c, f, octetAlign);
 }
 
@@ -787,7 +700,12 @@ std::atomic<bool> Quit{false};
 void OnSig(int) { Quit.store(true); }
 
 // playout queue item: an audio packet, or (`event`) a telephone-event one
-struct PktItem { std::uint32_t ts; std::vector<std::uint8_t> payload; bool event = false; };
+struct PktItem {
+    std::uint32_t ts;
+    std::vector<std::uint8_t> payload;
+    bool event = false;
+    Clock::time_point received = Clock::now();
+};
 
 // --selftest: pack->depay roundtrip of every frame type, both payload
 // formats, both AMR codecs; G.711 digital zero, idempotence over the whole
@@ -797,14 +715,9 @@ struct PktItem { std::uint32_t ts; std::vector<std::uint8_t> payload; bool event
 int SelfTest() {
     imsd::PipeWireTargets targets{"call.mic", "call.audio", "call-graph"};
     if (!targets.Valid()) return 1;
-    for (bool play : {false, true}) {
-        std::vector<std::string> args;
-        imsd::PipeWireTargets{}.Append(args, play);
-        if (!args.empty()) return 1;
-        targets.Append(args, play);
-        if (args != std::vector<std::string>{"--remote", "call-graph", "--properties",
-                "node.dont-fallback=true node.dont-reconnect=true node.dont-move=true",
-                "--target", play ? "call.audio" : "call.mic"}) return 1;
+    if (!imsd::CallAudio::SelfTest()) {
+        std::println(std::cerr, "selftest FAIL PipeWire graph or PCM handoff");
+        return 1;
     }
     for (auto bad : {"../other", "-v", "other graph", "other/graph", "test\n", "x=y"}) {
         if (imsd::PipeWireTargets{bad, "", ""}.Valid() || imsd::PipeWireTargets{"", bad, ""}.Valid() ||
@@ -972,10 +885,6 @@ int main(int argc, char** argv) {
     auto frameSamples = static_cast<std::size_t>(FrameSamples(codec));
     bool mic = EnvBool("MIC", false);
     bool play = EnvBool("PLAY", false);
-    if (connected && (mic || play) && geteuid() == 0 && Session(true).name.empty()) {
-        std::println(std::cerr, "imsd-media: no audio session");
-        return 1;
-    }
     int amrMode = std::atoi(EnvOr("AMR_MODE", codec == Codec::AmrWb ? "2" : "7").c_str());
     double gain = std::atof(EnvOr("GAIN", "1.0").c_str());
     double playGain = std::atof(EnvOr("PLAY_GAIN", "1.0").c_str());
@@ -988,9 +897,17 @@ int main(int argc, char** argv) {
     const int dtmfPt = std::atoi(EnvOr("DTMF_PT", "0").c_str());
     const int dtmfRxPt = std::atoi(EnvOr("DTMF_RX_PT", EnvOr("DTMF_PT", "0").c_str()).c_str());
     constexpr int ExitMediaTimeout = 3;
-    constexpr int PrimeFrames = 8;
+    const int PrimeFrames = play ? 1 : 8;
     constexpr int MaxFill = 25;
-    constexpr std::size_t PlayqMax = 256;
+    const std::size_t PlayqMax = play ? 6 : 256;
+    // Fork before any media threads start. Only PCM crosses into the
+    // desktop user's PipeWire process.
+    imsd::CallAudio audio;
+    const bool liveMic = mic && micSrc.empty();
+    if ((liveMic || play) && !audio.Start(targets, rate, liveMic, play)) {
+        std::println(std::cerr, "imsd-media: no audio session");
+        return 1;
+    }
 
     timeval tv{0, 20000};  // 20 ms recv timeout
     if (setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv) != 0) return 1;
@@ -1005,9 +922,10 @@ int main(int argc, char** argv) {
     // senders pay them out slot by slot
     DtmfSender dtmf;
 
-    // ---- mic uplink thread: pw-record (or the MIC_SRC file, real-time paced)
-    // through the codec's encoder, one RTP packet per 20 ms frame — or the
-    // event packet whose slot it is
+    const auto silence = SilenceFrame(codec, 0, octetAlign);
+    for (int i = 0; i < 5; i++) dtmf.SendSlot(sock, st, dtmfPt, silence);  // latch burst
+    // ---- mic uplink. The RTP clock is independent of route changes,
+    // microphone mute and PipeWire graph quanta.
     std::atomic<bool> stop{false};
     std::jthread micThread;
     if (mic) {
@@ -1018,35 +936,28 @@ int main(int argc, char** argv) {
                 return;
             }
             int fd = -1;
-            pid_t pid = -1;
             if (!micSrc.empty()) {
                 fd = open(micSrc.c_str(), O_RDONLY);
                 if (fd < 0) {
                     std::println(std::cerr, "imsd-media: mic: cannot open MIC_SRC {}", micSrc);
                     return;
                 }
-            } else {
-                Child rec = SpawnPw(false, /*toChild=*/false, rate, targets);
-                if (rec.pid < 0) return;
-                fd = rec.fd;
-                pid = rec.pid;
             }
-            std::vector<std::uint8_t> raw(frameSamples * 2);
             std::vector<std::int16_t> samples(frameSamples);
             auto next = Clock::now();
+            st.micOn.store(true);
             while (!stop.load()) {
-                if (!ReadExact(fd, raw.data(), raw.size(), stop)) {
-                    if (stop.load()) break;
-                    std::println(std::cerr, "imsd-media: mic: {} EOF; silence fallback", pid > 0 ? "pw-record" : "MIC_SRC");
+                if (fd >= 0 && !ReadExact(fd, reinterpret_cast<std::uint8_t*>(samples.data()),
+                                         samples.size() * sizeof(samples[0]), stop)) {
+                    if (!stop.load()) std::println(std::cerr, "imsd-media: mic: MIC_SRC EOF; silence fallback");
                     break;
                 }
-                if (pid < 0) {
-                    // a file delivers instantly; pace it like a microphone
-                    next += std::chrono::milliseconds(20);
-                    std::this_thread::sleep_until(next);
-                }
-                st.micOn.store(true);
-                std::memcpy(samples.data(), raw.data(), raw.size());
+                constexpr auto tick = std::chrono::milliseconds(20);
+                next += tick;
+                if (next < Clock::now() - tick) next = Clock::now();
+                std::this_thread::sleep_until(next);
+                if (stop.load()) break;
+                bool captured = fd >= 0 || audio.Capture(samples);
                 if (gain != 1.0)
                     for (auto& sample : samples) {
                         int v = static_cast<int>(sample * gain);
@@ -1060,34 +971,20 @@ int main(int argc, char** argv) {
                     payload = G711Payload(codec, samples);
                 }
                 // the slot's packet: the event's, or this frame
-                dtmf.SendSlot(sock, st, dtmfPt, payload, true);
+                if (!captured && payload.empty()) dtmf.SendSlot(sock, st, dtmfPt, silence);
+                else dtmf.SendSlot(sock, st, dtmfPt, payload, captured);
             }
             st.micOn.store(false);
-            close(fd);
-            if (pid > 0) {
-                kill(pid, SIGKILL);
-                waitpid(pid, nullptr, 0);
-            }
+            if (fd >= 0) close(fd);
         });
     }
 
     // ---- downlink playout (decode + RTP-timestamp clock reconstruction).
-    // Runs for pw-play (PLAY=1) and/or the PCM dump (PCM_DUMP=1).
+    // Runs for PipeWire playback and/or the optional synthetic PCM dump.
     Decoder dec;
-    Child playCh;
-    bool playOn = false;
-    bool decodeOn = false;
-    if (play || pcmDump) {
-        if (!amr || dec.Open(codec)) {
-            if (play) {
-                playCh = SpawnPw(true, /*toChild=*/true, rate, targets);
-                playOn = playCh.pid >= 0;
-            }
-            decodeOn = playOn || pcmDump;
-        } else {
-            std::println(std::cerr, "imsd-media: play: {} decoder unavailable; capture only", CodecName(codec));
-        }
-    }
+    bool decodeOn = (play || pcmDump) && (!amr || dec.Open(codec));
+    if ((play || pcmDump) && !decodeOn)
+        std::println(std::cerr, "imsd-media: play: {} decoder unavailable; capture only", CodecName(codec));
     std::FILE* pcmFile = decodeOn && pcmDump ? std::fopen((std::format("{}.pcm", out)).c_str(), "wb") : nullptr;
     std::mutex qlock;
     std::condition_variable qcv;
@@ -1101,19 +998,12 @@ int main(int argc, char** argv) {
     std::jthread playThread;
     if (decodeOn) {
         playThread = std::jthread([&] {
+            Clock::time_point received;
+            bool submitted = false;
             auto writePcm = [&](std::span<const std::int16_t> pcm) {
                 if (pcmFile) std::fwrite(pcm.data(), 2, pcm.size(), pcmFile);
-                if (!playOn) return true;
-                std::size_t bytes = pcm.size() * 2;
-                const char* p = reinterpret_cast<const char*>(pcm.data());
-                std::size_t off = 0;
-                while (off < bytes) {
-                    if (!PipeReady(playCh.fd, POLLOUT, stop)) return false;
-                    ssize_t w = write(playCh.fd, p + off, std::min<std::size_t>(bytes - off, PIPE_BUF));
-                    if (w <= 0) return false;
-                    off += static_cast<std::size_t>(w);
-                }
-                return true;
+                submitted = !play || (!stop.load() && audio.Play(pcm, received));
+                return !play || !stop.load();
             };
             auto applyGain = [&](std::vector<std::int16_t>& pcm) {
                 if (playGain == 1.0) return;
@@ -1140,6 +1030,7 @@ int main(int argc, char** argv) {
                     item = std::move(playq.front());
                     playq.pop_front();
                 }
+                received = item.received;
                 if (item.event) {
                     // The far end's key press, played as the tone it stands
                     // for (§2.5.2.2 leaves rendering to the receiver). The
@@ -1226,7 +1117,7 @@ int main(int argc, char** argv) {
                     std::vector<std::int16_t> pcm = decodeFrame(f);
                     applyGain(pcm);
                     if (!writePcm(pcm)) return;
-                    rxPlayed++;
+                    if (submitted) rxPlayed++;
                 }
                 expect = (item.ts + static_cast<std::uint32_t>(frameSamples * frames.size())) & 0xFFFFFFFF;
             }
@@ -1290,12 +1181,9 @@ int main(int argc, char** argv) {
     });
 
     // ---- main recv loop
-    std::vector<std::uint8_t> silence = SilenceFrame(codec, 0, octetAlign);
-    for (int i = 0; i < 5; i++) dtmf.SendSlot(sock, st, dtmfPt, silence);  // latch burst, the one path
-
     std::FILE* dump = rtpDump ? std::fopen((std::format("{}.rtp", out)).c_str(), "wb") : nullptr;
     double t0 = Now();
-    double lastTx = 0;
+    double lastTx = t0;
     double lastRx = Now();
     std::uint64_t rx = 0;
     std::uint64_t rxBytes = 0;
@@ -1394,22 +1282,6 @@ int main(int argc, char** argv) {
     if (playThread.joinable()) playThread.join();
     if (dump) std::fclose(dump);
     if (pcmFile) std::fclose(pcmFile);
-    if (playOn) {
-        close(playCh.fd);
-        int status;
-        for (int i = 0; i < 20; i++) {
-            auto done = waitpid(playCh.pid, &status, WNOHANG);
-            if (done == playCh.pid || (done < 0 && errno == ECHILD)) {
-                playCh.pid = -1;
-                break;
-            }
-            usleep(100000);
-        }
-        if (playCh.pid > 0) {
-            kill(playCh.pid, SIGKILL);
-            while (waitpid(playCh.pid, nullptr, 0) < 0 && errno == EINTR) {}
-        }
-    }
     close(sock);
 
     if (connected) {

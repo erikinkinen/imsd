@@ -31,8 +31,8 @@ channels) and, for the P-CSCF list
 the network put in the ims PDN's PCO, through its own QMI WDS client
 (`imsd-pcscf`, a raw QRTR socket bound to the bearer's mux data port — §13),
 installs its security
-associations with `ip xfrm`, and plays and records audio with the PipeWire
-tools (`pw-play`, `pw-record`). In practice that means a Qualcomm modem on a
+associations with `ip xfrm`, and plays and records audio through libpipewire.
+In practice that means a Qualcomm modem on a
 mainline kernel with working WWAN/ModemManager integration, kernel ESP, and
 PipeWire. The MediaTek backend instead uses a ModemManager bearer,
 a private card socket and the selected platform's management interface.
@@ -67,7 +67,8 @@ See the README for backend selection and tested configurations.
 | `tests/Backend/` | The QMI backend compiled with the daemon sources. A private PATH provides synthetic modem and routing commands. |
 | `implementations/process.cpp` | Subprocess output capture and environment lookup for the daemon. |
 | `implementations/main.cpp` | The `imsd` daemon shell: GLib main loop, GDBus service, sockets, subprocesses, the registration sequence and the run loop that pumps the core. |
-| `implementations/media.cpp` | `imsd-media`, the per-call RTP leg, DTMF included (RFC 4733 events out, queued by `dtmf <tones>` lines on its stdin; the far end's events in, played as tones). Pure std + POSIX, dlopen's the AMR codecs. |
+| `implementations/media.cpp` | `imsd-media`, the per-call RTP leg, including RFC 4733 events and dynamically loaded AMR codecs. |
+| `implementations/audio/pipewire.cpp` | Session-user audio process for both call streams and a bounded PCM transport. |
 | `implementations/qcom/pcscf.cpp` | `imsd-pcscf`, the P-CSCF reader: the AF_QIPCRTR socket, the WDS service lookup and the Bind Mux Data Port / Set IP Family / Get Current Settings sequence around `Imsd:Qmi` (plus Get Profile Settings with `--profile`, Get Packet Service Status with `-v`). std + POSIX + the Linux QRTR UAPI (`<linux/qrtr.h>`), no GLib; never Start/Stop Network. |
 | `tests/<Suite>/main.cpp` | The nine core suites: `Util`, `Aka`, `Ipsec`, `Qmi`, `Messages`, `Engine`, `Sip`, `Sdp`, `Sms`. |
 | `packaging/` | systemd units, the bring-up and upgrade scripts, D-Bus and polkit policies, presets, `APKBUILD.binary` and the CI helpers (§9). |
@@ -90,7 +91,7 @@ in every source but the re-exporting `Imsd.cppm`, clang + libc++ + lld.
 | `imsd-core` | static library | the `Imsd` module and its nine partitions | — | Pure `import std` C++, no GLib, no I/O side effects: every message, digest, SA command and call-state decision is here and unit-testable on any dev box without a bus, a modem or a phone. |
 | `imsd` | executable | `implementations/main.cpp` | `imsd-core`, `imsd-bus`, gio-2.0, pthread | The daemon. Default product. |
 | `imsd-bus` | static library | `interfaces/ImsdBus.cppm` | gio-2.0 | The polkit gate for `net.catcrafts.IMS1.Voice` and `net.catcrafts.IMS1.Messaging`. |
-| `imsd-media` | executable | `implementations/media.cpp` | `-ldl -lpthread` | The RTP/AMR data plane, spawned once per call. No GLib, no core. A separate process for crash isolation and for the far-end-hangup exit-code contract (§7.6). `-- --product=media`. |
+| `imsd-media` | executable | `implementations/media.cpp`, `implementations/audio/pipewire.cpp`, `implementations/mtk/policy.cpp` | `-ldl -lpthread -lpipewire-0.3` | The RTP/AMR data plane, spawned once per call. A separate process for crash isolation and for the far-end-hangup exit-code contract (§7.6). `-- --product=media`. |
 | `imsd-pcscf` | executable | `implementations/qcom/pcscf.cpp` | `imsd-core` | The P-CSCF reader `ims-pdn-up.sh` runs once the ims PDN is up (§7.3): one QMI WDS client over a raw QRTR socket, bound to the bearer's mux data port, asking for the call's runtime settings. Prints the PCO's P-CSCF list; never sends Start Network or Stop Network (its writes are its own client's mux binding and IP family, §12), and the call stayed connected and the registration stood after it (§13). Built with `-- --product=pcscf`. |
 
 The rule behind the split: **`imsd-core` stays GLib-free and free of I/O so
@@ -235,8 +236,8 @@ order are the core's, with tests.
 ### 4.1 Native, with crafter-build
 
 crafter-build is the Crafter.Build Flatpak. It carries its own clang, lld and
-libc++, and its SDK (org.freedesktop.Sdk, from Flathub) has the gio-2.0
-headers, so the host needs Flatpak and nothing else:
+libc++. Its SDK must provide the development files for `gio-2.0` and
+`libpipewire-0.3` through pkg-config.
 
 ```sh
 flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
@@ -1544,7 +1545,7 @@ passed them, CI never ran them, and the census kept here was dead weight
   scripts (`imsd-handover.sh` reads a pre-0.3.10 daemon's `bring-up deferred: …
   next fresh registration in N min`), so changing one is an interface change.
 - GLib only in `main.cpp` and its private implementation files and `ImsdBus.cppm`.
-  `media.cpp` is std + POSIX. The partitions are std only.
+  Keep libpipewire in `implementations/audio/pipewire.cpp`. The partitions are std only.
 
 ## 7. How the daemon works
 
@@ -2336,9 +2337,9 @@ containing that string has no effect.
 
 `imsd-media` is one process per call: `imsd-media <local-ip> <rtp-port>
 <remote-ip> <remote-port> <pt> <secs> <out-base>`. It binds the advertised
-RTP port (`RTP_PORT`, default 50004), sends uplink frames from `pw-record`
+RTP port (`RTP_PORT`, default 50004), sends uplink frames from PipeWire
 through the encoder, captures the downlink, and with `PLAY=1` reconstructs
-the media clock from RTP timestamps so `pw-play` stays real-time-paced
+the media clock from RTP timestamps so playback stays real-time-paced
 through far-end DTX silence. Codecs: AMR-WB (16 kHz, the default), AMR
 narrowband and G.711 PCMA/PCMU (8 kHz, what a PSTN gateway offers); AMR
 frames ride RFC 4867 payloads, octet-aligned or bandwidth-efficient
@@ -2356,7 +2357,7 @@ slots of audio before the next tone; the audio's own sender carries the
 events — per captured frame (a silence tick without a mic) the event
 packet goes in the frame's place, one packet per slot — so events and
 audio share the stream's sequence and timestamp space (RFC 4733 §2.1), the
-clock stays the capture's, and the audio after an event is stamped as if
+clock advances every 20 ms, and the audio after an event is stamped as if
 it had run through it; a line of more than 4096 bytes is
 dropped through its end and the next line goes. The far end's events —
 taken at `DTMF_RX_PT` (our offer's 98 or 100 on a call we placed, the
@@ -2385,17 +2386,25 @@ seat0 (`loginctl show-seat seat0`; a greeter does not count) when it has a
 `AUDIO_USER`. `AUDIO_USER` set in imsd's own environment pins an account
 instead; one that is not an account falls back to logind. imsd as packaged
 (root, on the system bus) logs the resolution at start and when a call's
-media starts (`audio session: …`), `imsd-media` once per call. An `imsd-media` started without the variable at all (by hand, or
+media starts (`audio session: …`). An `imsd-media` started as root without the variable at all (by hand, or
 by an imsd older than 0.3.10 while an upgrade replaces it) tries the
 account `user`, its old default.
 
-`IMSD_AUDIO_REMOTE` selects a PipeWire server for both the seat socket
-check and the helpers. `IMSD_AUDIO_SOURCE` and `IMSD_AUDIO_SINK` pin the
-corresponding helper with `--target`. The stream properties disable
-fallback, moves and reconnection in WirePlumber. The daemon and media
-worker validate the names with `implementations/pipewire-targets.hpp`
-before use. The media self-test checks both command lines and rejects
-unsafe names.
+`IMSD_AUDIO_REMOTE` selects the server for both the seat socket check and
+the audio process. Before starting threads, the media worker forks one
+child. The child closes the RTP, policy and control descriptors, drops
+supplementary groups and switches to the session GID and UID before
+initializing PipeWire. Only a nonblocking PCM socket connects the two.
+It recreates the graph after a server disconnect. A paused stream waits
+for a route. Capture starvation sends silence on the 20 ms RTP clock.
+
+The two mono streams share one PipeWire client and one per-call
+`node.group`. Both have the Communication role. The session manager
+links them explicitly. Neither automatically connects to a default
+device. `IMSD_AUDIO_SOURCE` and `IMSD_AUDIO_SINK` can pin targets for a
+standalone setup. The daemon and media worker validate the names with
+`implementations/pipewire-targets.hpp`. The media self-test covers stream
+properties, unsafe names, PCM framing, stale data and disconnects.
 
 ### MediaTek SoC bearer ownership
 
@@ -3474,7 +3483,7 @@ It declares `provides="81voltd=$pkgver-r$pkgrel"`: this satisfies
 `soc-qcom-modem`'s dependency and excludes the real package, because 81voltd
 serves the modem's own ims-PDN requests, races imsd for the PDN and flaps it
 with a new prefix every ~2.5 min — two IMS stacks cannot share one PDN.
-`depends` lists `modemmanager`, the AMR codec libraries, `pipewire-tools` and
+`depends` lists `modemmanager`, the AMR codec libraries, libpipewire and
 `polkit` (the gate fails closed without it). There is no OpenRC service: the
 unit's sequencing is only tested under systemd.
 

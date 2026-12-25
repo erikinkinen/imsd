@@ -221,16 +221,23 @@ updating the firewall rules `ims-pdn-up.sh` installs.
 
 ### imsd-media (per-call, set through imsd's environment)
 
+Each call publishes mono capture and playback streams to the session user's
+PipeWire server. Both use the same client and a per-call `node.group`, with
+`media.role=Communication`. A session manager must link them to the call
+route. Automatic linking to default devices is disabled. A missing microphone
+link keeps the RTP clock running with silence. Route changes discard buffered
+speech and a server restart recreates the streams.
+
 The three `IMSD_AUDIO_*` names start with an ASCII letter or digit and
 may contain letters, digits, dots, underscores and hyphens up to 127
-characters. Leave a name empty to use the usual PipeWire selection.
+characters. Leave source and sink empty for session policy to select the route.
 The special target `0` would disable linking and is rejected.
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `MIC`, `PLAY` | `1`, `1` | uplink mic capture / downlink playout via PipeWire, as imsd passes them (`imsd-media` started by hand defaults both to off) |
 | `AUDIO_USER` | *(auto)* | account whose PipeWire session carries call audio; imsd sets it per call from logind's seat0 session. Set in imsd's own environment it pins an account instead |
-| `IMSD_AUDIO_SOURCE`, `IMSD_AUDIO_SINK` | *(unset)* | PipeWire target names for microphone capture and playback. A pinned stream asks the session manager to disable fallback, rerouting and reconnection. |
+| `IMSD_AUDIO_SOURCE`, `IMSD_AUDIO_SINK` | *(unset)* | Optional explicit PipeWire targets for standalone setups. A pinned stream requests only that target with fallback and moves disabled. |
 | `IMSD_AUDIO_REMOTE` | *(unset)* | Optional PipeWire server name in the audio user's runtime directory. |
 | `GAIN`, `PLAY_GAIN` | `10`, `1.0` | uplink / downlink gain, as imsd passes them (`imsd-media` started by hand defaults `GAIN` to `1.0`) |
 | `AMR_MODE` | `2` | AMR encoder mode of whichever AMR codec is active, as imsd passes it (12.65 kbit/s for AMR-WB; `imsd-media` started by hand defaults to 2 for AMR-WB and 7 for AMR) |

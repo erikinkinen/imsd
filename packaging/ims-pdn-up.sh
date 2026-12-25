@@ -94,8 +94,7 @@ log "modem $MODEM"
 
 # ---- nothing to do: a clean exit, not a retry loop. imsd reads IMSD_IDLE=
 # from /run/imsd.env, logs it and exits 0, which Restart=on-failure leaves
-# alone — the unit stays inactive until the next boot, a `systemctl start
-# imsd` or a start of imsd-ofonod (its Wants=imsd.service, the Phosh image).
+# alone. The unit stays inactive until the next boot or a manual start.
 # Installing the package and inserting a SIM is the opt-in; no configuration
 # file changes what follows. The dead ends are facts: no SIM (the modem's
 # `failed` state with a SIM reason; final until ModemManager re-probes;
@@ -108,8 +107,7 @@ log "modem $MODEM"
 # detached — any other read, a timeout or a transient cause starts the count
 # again — and — the daemon's own, with the same clean exit — a
 # bring-up that ends with no P-CSCF (none configured, the PCO names none)
-# and no registration of imsd's own to resume. One attempt per boot (or per
-# such imsd-ofonod start). What is not a fact exits 1 like a disabled radio
+# and no registration of imsd's own to resume. A transient failure exits 1
 # and the restart retries: ten failures without coverage, a SIM still waiting
 # for its PIN, a modem without an ims profile (the APN-string connect is
 # tried), an APN-string series (the modem's own wall under an IPv4 attach,

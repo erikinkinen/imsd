@@ -3,9 +3,8 @@
 <!-- SPDX-FileCopyrightText: Copyright (C) 2026 Catcrafts® -->
 <!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
  "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
-<!-- Call control on imsd (net.catcrafts.IMS1) and imsd-ofonod (org.ofono):
-     both daemons ask polkit about the Voice action before they place,
-     answer or end a call for a caller; imsd asks about the Messaging action
+<!-- imsd asks polkit about the Voice action before placing, answering
+     or ending a call for a client. It checks the Messaging action
      before it sends a short message over IP for one, lets one hear the
      message signals (Subscribe) or read and delete the stored ones
      (List, Delete). The defaults are

@@ -25,9 +25,7 @@ static std::vector<std::string> PkgConfig(std::string_view args) {
     return flags;
 }
 
-// GDBus (gio-2.0) — bus layer for the two daemons; chosen over sd-bus because
-// the platform stack (ModemManager, libqmi for the future direct-AKA port) is
-// GLib, so they want a GMainLoop regardless.
+// The daemon and its polkit gate both use GDBus.
 static void ApplyGioFlags(Configuration& cfg) {
     if (!cfg.sysroot.empty()) {
         // cross build (e.g. --target=aarch64-alpine-linux-musl
@@ -55,8 +53,7 @@ static void ApplyGioFlags(Configuration& cfg) {
     }
 }
 
-// ImsdBus — the polkit gate imsd and imsd-ofonod put in front of call
-// control. A static library of its own: GLib, so outside imsd-core.
+// Keep the polkit gate in a separate library so imsd-core stays GLib-free.
 static std::unique_ptr<Configuration> BusLibrary(std::span<const std::string_view> args) {
     auto bus = std::make_unique<Configuration>();
     bus->path = "./";
@@ -74,65 +71,21 @@ static std::unique_ptr<Configuration> BusLibrary(std::span<const std::string_vie
 }
 
 extern "C" Configuration CrafterBuildProject(std::span<const std::string_view> args) {
-    // Five executables come out of this repo; which one a build produces is
-    // chosen by `--product=`:
+    // Select one of three executables with `--product=`.
     //   daemon (default) — imsd, the control-plane daemon (GDBus + engine),
     //                      and the unit tests, which link imsd-core.
     //   media            — imsd-media, the standalone RTP/AMR-WB data plane
     //                      the daemon spawns per call (pure std + POSIX, no
     //                      core, no GLib). Built with `-- --product=media`.
-    //   dialerd          — imsd-dialerd, the session-bus Plasma Dialer
-    //                      backend (org.kde.telephony.*) bridging to imsd
-    //                      (pure GDBus translation, no core).
-    //   ofonod           — imsd-ofonod, the system-bus GNOME Calls backend
-    //                      (org.ofono.*) bridging to imsd, for Phosh and
-    //                      GNOME Mobile (GDBus translation plus the imsd-bus
-    //                      polkit gate on its callers, no core).
     //   pcscf            — imsd-pcscf, the P-CSCF reader ims-pdn-up.sh runs
     //                      once the ims PDN is up: one QMI WDS client over a
     //                      raw QRTR socket (pure std + POSIX, links the core
     //                      for Imsd:Qmi, no GLib).
     bool wantMedia = false;
-    bool wantDialerd = false;
-    bool wantOfonod = false;
     bool wantPcscf = false;
     for (std::string_view a : args) {
         if (a == "--product=media") wantMedia = true;
-        if (a == "--product=dialerd") wantDialerd = true;
-        if (a == "--product=ofonod") wantOfonod = true;
         if (a == "--product=pcscf") wantPcscf = true;
-    }
-    if (wantOfonod) {
-        Configuration ofonod;
-        ofonod.path = "./";
-        ofonod.name = "imsd-ofonod";
-        ofonod.outputName = "imsd-ofonod";
-        ApplyStandardArgs(ofonod, args);
-        ofonod.type = ConfigurationType::Executable;
-        static auto Bus = BusLibrary(args);
-        ofonod.dependencies = { Bus.get() };
-        {
-            std::array<fs::path, 0> ifaces = {};
-            std::array<fs::path, 1> impls = { "implementations/ofonod" };
-            ofonod.GetInterfacesAndImplementations(ifaces, impls);
-        }
-        ApplyGioFlags(ofonod);
-        return ofonod;
-    }
-    if (wantDialerd) {
-        Configuration dialerd;
-        dialerd.path = "./";
-        dialerd.name = "imsd-dialerd";
-        dialerd.outputName = "imsd-dialerd";
-        ApplyStandardArgs(dialerd, args);
-        dialerd.type = ConfigurationType::Executable;
-        {
-            std::array<fs::path, 0> ifaces = {};
-            std::array<fs::path, 1> impls = { "implementations/dialerd" };
-            dialerd.GetInterfacesAndImplementations(ifaces, impls);
-        }
-        ApplyGioFlags(dialerd);
-        return dialerd;
     }
     if (wantMedia) {
         Configuration media;

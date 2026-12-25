@@ -5,16 +5,15 @@
 
 Userspace IMS/VoLTE daemon for mainline Linux phones.
 
-Most Linux phones drive the modem's internal IMS engine.
-imsd implements the whole IMS client in userspace instead wired into
-PipeWire so a stock mobile dialer like Plasma Dialer or GNOME Calls under Phosh
-can place and receive real VoLTE calls on a commercial network.
+imsd implements the IMS client in userspace and carries call audio over
+PipeWire. With the optional ModemManager provider, mobile dialers can
+place and receive VoLTE calls through the usual ModemManager interfaces.
 
 For reliable call progress, imsd recognizes `100rel` in a list or on a
 separate SIP `Require` line. It acknowledges reliable provisional
 responses with PRACK and supports reliable ringing on incoming calls.
 
-Calls verified by community members to be fully working:
+Community members verified calls on the following upstream builds.
 
 | Device | OS | Carrier |
 |---|---|---|
@@ -40,7 +39,7 @@ The modem's manufacturer and model strings play no role in this check.
 Both versions require `ccmni-ims0`, the USIM socket and the private bearer
 handoff described in AGENTS.md §7.7. Stock ModemManager alone lacks these
 extensions. The daemon owns the bearer, IPv6 configuration, P-CSCF routes
-and per-call RTP routing. Dialers use the same `net.catcrafts.IMS1` API.
+and per-call RTP routing. The `net.catcrafts.IMS1` API remains available.
 This backend is experimental. End-to-end VoLTE calls still need verification.
 
 Set `IMSD_BACKEND=mtk-soc` in `/etc/imsd.env` before
@@ -129,41 +128,20 @@ the call. Leave the option off if no policy service is installed.
 
 ## Install and configure
 
-For automatic updates add the Catcrafts Alpine repository. Note this does also pull in other packages.
-
-Otherwise just download the latest `imsd` and `imsd-systemd` APKs and install them.
-
-Both can be found in the packages tab:
-
-```
-https://forgejo.catcrafts.net/Catcrafts/-/packages/alpine/imsd
-```
+Install imsd and its systemd unit from packages built from this tree.
+The experimental voice provider also requires a compatible ModemManager
+build. The upstream binary releases have different desktop integration.
 
 ## Dialers
 
-imsd itself is desktop-agnostic: everything a dialer needs is on the system
-bus as `net.catcrafts.IMS1`. A small translation daemon per desktop speaks
-the backend protocol its dialer already consumes, so dialer, shell and the
-call-history/contacts stack run unmodified.
+Use the desktop's normal ModemManager backend, including the stock
+telephony service on Plasma Mobile or the `mm` provider in GNOME Calls.
+If an earlier installation disabled the desktop's modem service or
+overrode the dialer's provider, restore its default configuration.
 
-| Desktop | Daemon | Package | Owns | Consumed by |
-|---|---|---|---|---|
-| Plasma Mobile | `imsd-dialerd` | `imsd` | `org.kde.telephony.*` (session bus) | plasma-dialer + kde-telephony-daemon, replacing `modem-daemon` |
-| Phosh / GNOME Mobile | `imsd-ofonod` | `imsd-ofono` | `org.ofono` (system bus) | GNOME Calls' `ofono` provider plugin |
-
-Plasma Mobile needs nothing beyond the `imsd` package: `imsd-dialerd` is
-autostarted in the session in place of plasma-dialer's `modem-daemon`, whose
-own autostart must be off — the package hides it for accounts created after
-the install (`/etc/skel`); an existing account hides it itself with a
-`Hidden=true` copy of `org.kde.modem.daemon.desktop` in `~/.config/autostart`.
-
-For Phosh and GNOME Mobile, `apk add imsd-ofono` enables `imsd-ofonod` and
-points GNOME Calls at its `ofono` provider (a gschema override; the per-user
-equivalent is `gsettings set org.gnome.Calls autoload-plugins "['ofono']"`).
-Do not run it alongside a real `ofonod`.
-
-Call control is polkit's `net.catcrafts.IMS1.Voice`: the active local
-session and root may place, answer and end calls; an ssh login may not.
+Direct clients can still use `net.catcrafts.IMS1`. Its polkit action
+`net.catcrafts.IMS1.Voice` grants call control to the active local
+session and root.
 
 ### Experimental ModemManager voice provider
 
@@ -228,7 +206,7 @@ Configuration is environment variables in `/etc/imsd.env`, none are required.
 | `SIP_TRANSPORT` | `auto` | transport of the protected leg (the second REGISTER and everything after it): `tcp`, `udp`, or `auto` = TCP, falling back to a fresh registration over UDP when the P-CSCF leaves two TCP connects unanswered — but only on a phone that has never registered over TCP: once the state file records a TCP registration, a silent connect is treated as an outage, not a policy (delete the file or set `udp` to override, e.g. after a SIM change). The challenge (first REGISTER) is always UDP. Over UDP a REGISTER or INVITE larger than ~1.2 KB leaves as IPv6 fragments at the ims PDN's 1280-byte MTU (the journal says so once per flow); there are no SIP retransmission timers over UDP yet, so a lost datagram costs a timeout. The SAs, the listener and the firewall rule cover both transports |
 | `SMS_OVER_IMS` | `0` | `1` takes short messages over IMS (AGENTS.md §7.9): the REGISTER Contact advertises `+g.3gpp.smsip` and `net.catcrafts.IMS1.Messaging.Send` submits one; off, imsd does not advertise it and refuses `Send` (AGENTS.md §7.9 says how imsd answers a text the network sends anyway) |
 | `SMSC` | *(EF_SMSP)* | the service centre a submission is addressed to, in international form (`+31653131313`; spaces, dashes and dots dropped; a national or `00`-prefixed number, or a `*` or `#` in it, is refused at bring-up); unset, imsd reads the (U)SIM's EF_SMSP record 1. Without either, `Send` fails with the reason |
-| `EMERGENCY_NUMBERS` | *(empty)* | comma-separated additions to the builtin 112/911 emergency numbers (e.g. a private test core's short code). SIM `EF_ECC` is not read yet. `imsd-ofonod` reads it too, for the oFono `EmergencyNumbers` property |
+| `EMERGENCY_NUMBERS` | *(empty)* | comma-separated additions to the builtin 112/911 emergency numbers (e.g. a private test core's short code). SIM `EF_ECC` is not read yet. |
 | `RTP_PORT` | `50004` | local RTP port advertised in SDP |
 | `PRECOND` | `0` | `1` offers SDP QoS preconditions |
 | `CODECS` | *(empty — defaults)* | comma-separated codec preference list over `AMR-WB`, `AMR` (or `AMR-NB`), `PCMA`, `PCMU`: restricts and orders both the codecs offered on an outgoing call and those accepted from an inbound offer (default: offer AMR-WB + AMR, accept all four in that order). A bench knob — a network whose gateway transcodes every caller up to AMR-WB otherwise never lets the narrowband path run |
@@ -276,9 +254,6 @@ The special target `0` would disable linking and is rejected.
 | `CallStateChanged` | `s s s` (callUni, state, reason) |
 | `CallDeleted` | `s` |
 | `RegistrationChanged` | `b` |
-
-Both `imsd-dialerd` and `imsd-ofonod` are users of this ABI.
-A new desktop needs a new translation daemon, not changes here.
 
 ### `net.catcrafts.IMS1.Messaging` (since 1.2.0)
 

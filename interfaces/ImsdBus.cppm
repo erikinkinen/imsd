@@ -2,21 +2,16 @@
 // SPDX-FileCopyrightText: Copyright (C) 2026 Catcrafts®
 
 /*
-ImsdBus — what the two system-bus daemons (imsd, imsd-ofonod) share on the
-bus side: the polkit gate in front of call control and messaging.
+ImsdBus — the polkit gate for call control and messaging.
 
-The bus policies let any local account reach both names, so the session
-account can dial whatever it is called; whether a caller may place, answer
-or end a call is polkit's net.catcrafts.IMS1.Voice, and whether it may send
-a short message, subscribe to the message signals or list and delete
-the stored ones net.catcrafts.IMS1.Messaging
-(packaging/net.catcrafts.IMS1.policy), both shaped like ModemManager's
-Voice action: the active local session and root, not an ssh login, an
-inactive session or a system service account. Reads (status, the call
-list, Messaging's GetStatus) stay open, as ModemManager's are to every local account, and the
-call signals reach them all; the message signals go to the
-connections Subscribe admitted through the same gate, a submission's
-outcome also to the connection that called Send.
+Local clients can reach net.catcrafts.IMS1. The Voice action gates call
+control. The Messaging action gates sending, subscribing to message
+signals and listing or deleting stored messages. By default polkit
+allows the active local session and root. See packaging/net.catcrafts.IMS1.policy.
+
+Status, call lists and call signals remain public. Only admitted
+subscribers receive message signals. Submission results also reach
+the connection that called Send.
 
 GLib, so not part of the GLib-free imsd-core.
 */

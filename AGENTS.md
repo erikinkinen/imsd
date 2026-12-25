@@ -22,9 +22,8 @@ kernel IPsec (ESP), call signalling for outgoing and
 incoming calls, and the RTP media plane (AMR-WB, AMR, G.711) wired into
 PipeWire, and since 1.2.0 short messages over IMS (TS 24.341: the SIP MESSAGE
 carrying an RP-DATA, a store, the Messaging interface —
-§7.9). A stock mobile dialer — Plasma Dialer, or GNOME Calls under Phosh
-and GNOME Mobile — places and receives real VoLTE calls on a commercial
-network through it.
+§7.9). Dialers can use ModemManager's standard Voice and Call interfaces
+when both services support the optional IMS provider (§8.2).
 
 The Qualcomm backend talks to the modem through ModemManager (`mmcli`) and `qmicli` over QRTR
 (the AKA run and the read of an ISIM's identity files go through UIM logical
@@ -54,7 +53,7 @@ See the README for backend selection and tested configurations.
 | `interfaces/Imsd-Messages.cppm` | `imsd::msg` — every SIP request and response imsd sends, built from an explicit `Context` (an empty one for `BuildBadRequest`'s 400) and per-request variables so the builders are pure functions (the shell takes one line, `P-Access-Network-Info`, out of an answer its server ports send on neither path of the SA pair on record: §12); `tests/Messages` is their suite. Also `IsEmergency`. Since 1.2.0 the SIP MESSAGE of SMS over IP (`BuildMessageSms`: an RP-DATA to the service centre's PSI, or an RP-ACK/RP-ERROR to the IP-SM-GW with In-Reply-To — TS 24.341 5.3.1.2 and 5.3.2.4), the `+g.3gpp.smsip` Contact tag behind `Context::smsOverIp`, `BuildResponse`, the final for an inbound MESSAGE outside a call's dialog (the 200, the 480, the 488): each Via row echoed in order and the To echoed with a tag added unless it already holds `tag=` (RFC 3261 8.2.6.2); since 1.2.1 `BuildBadRequest`, the 400 to a request cut short of the Content-Length read from it — any but an ACK or a CANCEL, in a call's dialog or not —, in that shape, a To tag it adds made from the request's header section and a secret of the run (RFC 3261 8.2.7); of requests that came whole, in-dialog requests, a MESSAGE among them, and the shell's answers to any other request outside a call — a NOTIFY, an OPTIONS, a method it does not handle; not an INVITE, whose 486 while a call exists is `BuildInviteResponse`'s — keep `BuildResponse200`'s hop-by-hop shape; and `ScPsi`, the service centre's PSI from its international number — never a dialled-number guess. |
 | `interfaces/Imsd-Engine.cppm` | `imsd::engine` — the decisions as pure reducers: `CallMachine` (one call's dialog, returning `Action`s for the shell), `RegRecovery` (the registration recovery policy, §7.4) and, since 1.2.0, SMS over IP (§7.9): `SmsOutbound` (one short message of ours on its way to the service centre, segment by segment, since 1.2.1 a segment that gets no answer, or an RP-ERROR with cause 41, sent once more with TP-RD set — TS 23.040 9.2.3.6 —, returning `SmsAction`s) and `OnSmsMessage` (what an inbound MESSAGE outside a call's dialog leads to: its final, the message or status report it delivered, the delivery report to send), and `RecentTransactions` (an inbound request's retransmission — the same Call-ID, CSeq and Via branch within 32 s (`TimerJ`), the branch being the value of the first `branch=` of its first Via row and a request with none or an empty one never matched — answered with the same final and not handled again) and, since 1.2.1, `RecentSubmissions` (the Call-IDs of the MESSAGEs our submissions went out in, an hour each, by which a submit report for one that is no longer in flight is known for ours — TS 24.341 5.3.1.2); `SameRecipient` and `StatusReportBook`, a status report's match to the message that asked for one — TP-MR and recipient — and its word for the whole message, with `SmsWordOrder`, the order of a message's words: the submission's first, a report's held until then (§7.9); `RunToken`, `SentSmsId` and `ReceivedSmsId`, the ids (§8.4); `StoredSms` with `FormatStoredSms`/`ParseStoredSms`, the record codec of the received-message store, and `StoredSmsBefore`, `List`'s order. Since 1.2.5 also `WakeAt`: when the phone has to be awake for imsd (§7.10). |
 | `interfaces/Imsd-Qmi.cppm` | `imsd::qmi` — the QMI WDS request bytes `imsd-pcscf` sends (Bind Mux Data Port, Set IP Family, Get Packet Service Status, Get Current Settings, Get Profile Settings), the message/TLV parser, the P-CSCF list readers (0x22 flag, 0x23 IPv4, 0x24 FQDN, 0x2E IPv6 — the last one libqmi does not model). |
-| `interfaces/ImsdBus.cppm` | `imsd::bus` — the polkit gate in front of call control and messaging (`Gated`'s `Action` parameter names the action), shared by imsd and imsd-ofonod. GLib, so outside `imsd-core`. |
+| `interfaces/ImsdBus.cppm` | `imsd::bus` — the polkit gate in front of call control and messaging (`Gated`'s `Action` parameter names the action). GLib, so outside `imsd-core`. |
 | `implementations/mm/` | Shared ModemManager access and ownership checks. |
 | `implementations/network/` | IPv6 link management, media routes and XFRM installation. |
 | `implementations/mtk/` | MediaTek backend, bearer policy and USIM transport. |
@@ -70,10 +69,8 @@ See the README for backend selection and tested configurations.
 | `implementations/main.cpp` | The `imsd` daemon shell: GLib main loop, GDBus service, sockets, subprocesses, the registration sequence and the run loop that pumps the core. |
 | `implementations/media.cpp` | `imsd-media`, the per-call RTP leg, DTMF included (RFC 4733 events out, queued by `dtmf <tones>` lines on its stdin; the far end's events in, played as tones). Pure std + POSIX, dlopen's the AMR codecs. |
 | `implementations/qcom/pcscf.cpp` | `imsd-pcscf`, the P-CSCF reader: the AF_QIPCRTR socket, the WDS service lookup and the Bind Mux Data Port / Set IP Family / Get Current Settings sequence around `Imsd:Qmi` (plus Get Profile Settings with `--profile`, Get Packet Service Status with `-v`). std + POSIX + the Linux QRTR UAPI (`<linux/qrtr.h>`), no GLib; never Start/Stop Network. |
-| `implementations/dialerd.cpp` | `imsd-dialerd`, the Plasma Mobile session-bus backend (`org.kde.telephony.*`). |
-| `implementations/ofonod.cpp` | `imsd-ofonod`, the GNOME Calls system-bus backend (`org.ofono`). |
 | `tests/<Suite>/main.cpp` | The nine core suites: `Util`, `Aka`, `Ipsec`, `Qmi`, `Messages`, `Engine`, `Sip`, `Sdp`, `Sms`. |
-| `packaging/` | systemd units, the bring-up and upgrade scripts, D-Bus and polkit policies, presets, the gschema override, `APKBUILD.binary` and the CI helpers (§9). |
+| `packaging/` | systemd units, the bring-up and upgrade scripts, D-Bus and polkit policies, presets, `APKBUILD.binary` and the CI helpers (§9). |
 | `.forgejo/workflows/package.yml` | CI: builds the aarch64 apks on every push to `main` and publishes them to the Forgejo Alpine registry (§9.4). |
 | `bin/`, `build/` | crafter-build's outputs and intermediates. Ignored. |
 
@@ -85,17 +82,15 @@ records, the texts with their numbers).
 
 ## 3. Build products
 
-Seven products come out of the tree. C++26 modules throughout, `import std;`
+Five products come out of the tree. C++26 modules throughout, `import std;`
 in every source but the re-exporting `Imsd.cppm`, clang + libc++ + lld.
 
 | Product | Kind | Built from | Links | Notes |
 |---|---|---|---|---|
 | `imsd-core` | static library | the `Imsd` module and its nine partitions | — | Pure `import std` C++, no GLib, no I/O side effects: every message, digest, SA command and call-state decision is here and unit-testable on any dev box without a bus, a modem or a phone. |
 | `imsd` | executable | `implementations/main.cpp` | `imsd-core`, `imsd-bus`, gio-2.0, pthread | The daemon. Default product. |
-| `imsd-bus` | static library | `interfaces/ImsdBus.cppm` | gio-2.0 | The polkit gate (`net.catcrafts.IMS1.Voice`; since 1.2.0 `net.catcrafts.IMS1.Messaging` too) imsd and imsd-ofonod both link. A translation daemon that runs as root on the system bus reaches imsd as root, which polkit always allows, so it gates its own callers through this or it is a bypass. |
+| `imsd-bus` | static library | `interfaces/ImsdBus.cppm` | gio-2.0 | The polkit gate for `net.catcrafts.IMS1.Voice` and `net.catcrafts.IMS1.Messaging`. |
 | `imsd-media` | executable | `implementations/media.cpp` | `-ldl -lpthread` | The RTP/AMR data plane, spawned once per call. No GLib, no core. A separate process for crash isolation and for the far-end-hangup exit-code contract (§7.6). `-- --product=media`. |
-| `imsd-dialerd` | executable | `implementations/dialerd.cpp` | gio-2.0 | Plasma Mobile integration: a session daemon owning `org.kde.telephony.{CallUtils,DeviceUtils,UssdUtils}`, bridging to imsd. GDBus translation only. A separate process because those are per-user session-bus names a root system daemon cannot own. `-- --product=dialerd`. |
-| `imsd-ofonod` | executable | `implementations/ofonod.cpp` | `imsd-bus`, gio-2.0 | GNOME Calls integration: a system daemon owning `org.ofono`, presenting imsd as an oFono modem. GDBus translation plus the polkit gate on its own callers. `-- --product=ofonod`. |
 | `imsd-pcscf` | executable | `implementations/qcom/pcscf.cpp` | `imsd-core` | The P-CSCF reader `ims-pdn-up.sh` runs once the ims PDN is up (§7.3): one QMI WDS client over a raw QRTR socket, bound to the bearer's mux data port, asking for the call's runtime settings. Prints the PCO's P-CSCF list; never sends Start Network or Stop Network (its writes are its own client's mux binding and IP family, §12), and the call stayed connected and the registration stood after it (§13). Built with `-- --product=pcscf`. |
 
 The rule behind the split: **`imsd-core` stays GLib-free and free of I/O so
@@ -261,8 +256,6 @@ grant its directory with `flatpak run --filesystem=<dir>`.
 ```sh
 crafter-build                       # bin/imsd-<target>-<march>-<mtune>-<id>/imsd
 crafter-build -- --product=media    # bin/imsd-media-…/imsd-media
-crafter-build -- --product=dialerd  # bin/imsd-dialerd-…/imsd-dialerd
-crafter-build -- --product=ofonod   # bin/imsd-ofonod-…/imsd-ofonod
 crafter-build -- --product=pcscf    # bin/imsd-pcscf-…/imsd-pcscf
 crafter-build test                  # the nine core suites and the backend suite
 ```
@@ -272,10 +265,8 @@ the `./bin/imsd-*/imsd` globs in §8.3 rely on that.
 
 A host-native binary built this way links the Flatpak's libc++ through an
 rpath into `/app/lib`: run it inside the sandbox (`flatpak run --command=sh
-net.catcrafts.CrafterBuild//stable`, with `--socket=session-bus` for §8.3's
-daemons — the sandbox's own session bus is a filter that refuses their names;
-`crafter-build test` runs the suites there
-anyway). A sysroot
+net.catcrafts.CrafterBuild//stable`). The development check (§8.3) starts
+its own private bus. A sysroot
 build (§4.2) gets no such rpath — it links the sysroot's libc++.
 
 ### 4.2 Cross-compiling for a phone (aarch64 Alpine / postmarketOS)
@@ -636,8 +627,7 @@ Rules:
   `Retry-After`, the
   renew arm and the back-off's survival across a refresh have run nowhere —
   §3, §7.4); a `Dial` bringing a recovery step
-  forward (imsd-ofonod refuses the `Dial` itself and imsd-dialerd forwards
-  it) has run on the workstation in a coverage gap, where the step it
+  forward has run on the workstation in a coverage gap, where the step it
   brought forward was the look at the modem (1.2.5's record below); one
   that brings a reconnect, or a fresh attempt that is due, forward is
   pinned in `tests/Engine` only;
@@ -742,8 +732,7 @@ Rules:
   another transaction ignored, a provisional
   restarting the wait, a request (an INVITE among them) dispatched and
   answered under the wait; an incoming call answered from a session's
-  dialer since the polkit gate — imsd-dialerd's `Accept` by the active
-  session, or GNOME Calls' `Answer` through imsd-ofonod's gate (imsd's own
+  dialer since the polkit gate (imsd's own
   `Accept` gate has run: refused for an account without a seat session and
   for nobody, accepted for root, 2026-10-04); a refused
   final carrying a `Warning`, a `Reason` or a `Server` header (KPN's 403s
@@ -800,8 +789,7 @@ Rules:
   network, an outage, a locked SIM, a modem without the profile) — the daemon's `idle:` exit for
   the script's keys ran on the host build (2026-10-12, exit 0), its own idle
   (nothing to register to), the discovery-failed exit 1, `main()`'s removal
-  of a pair the holds wrote off and `imsd-ofonod` starting without waiting
-  for imsd on the dev phone (2026-10-12). DTMF ran on the dev phone (KPN,
+  of a pair the holds wrote off on the dev phone (2026-10-12). DTMF ran on the dev phone (KPN,
   2026-10-14 to 16, the fp6 journal's `2026-10-14-dtmf-bench-1` to
   `2026-10-16-dtmf-bench-17-heard`): outgoing calls to voicemail over the bus
   (AMR-WB, telephone-event 98 — three tones, a string with a character
@@ -813,7 +801,7 @@ Rules:
   calls from that phone (the offer's 111 at 16 kHz)
   10 and 4 keys sent from the keypad (benches 3 and 4); on Plasma Mobile,
   11 keys from Plasma Dialer's keypad on an incoming call and 3 on an
-  outgoing narrowband one, through `imsd-dialerd` (bench 10); the stock
+  outgoing narrowband one through the former Plasma adapter (bench 10); the stock
   phone's key presses heard as tones (on GNOME Calls: bench 3's twelve on
   the renderer before the gap fill, bench 4's four on it with the gap
   fill; on Plasma Mobile: bench 10's ten on an incoming wideband call and
@@ -1472,8 +1460,7 @@ Rules:
   the same checks), the renderer's there — and on the dev phone by ear and
   by the leg's count of events rendered (bench 10); what a gateway does
   with the events is proven only by a call to one.
-- `imsd --session` and `imsd-ofonod --session` own their names on the session
-  bus for development without root, polkit or a phone (§8.3).
+- `imsd --session` exposes the development interface on the session bus (§8.3).
 
 ### Testing the experimental ModemManager provider
 
@@ -1556,8 +1543,7 @@ passed them, CI never ran them, and the census kept here was dead weight
   be in gets a journal line that names it; existing lines are grepped for by
   scripts (`imsd-handover.sh` reads a pre-0.3.10 daemon's `bring-up deferred: …
   next fresh registration in N min`), so changing one is an interface change.
-- GLib only in `main.cpp` and its private implementation files, `dialerd.cpp`,
-  `ofonod.cpp` and `ImsdBus.cppm`.
+- GLib only in `main.cpp` and its private implementation files and `ImsdBus.cppm`.
   `media.cpp` is std + POSIX. The partitions are std only.
 
 ## 7. How the daemon works
@@ -1600,12 +1586,9 @@ payload type as arguments, the codec and audio knobs in its environment
 (§7.6, §10.2) and its stdin on a pipe from imsd, the control pipe the DTMF
 tones travel down (§7.6).
 
-The desktop daemons are translation layers: `imsd-dialerd` runs as the
-session user (autostarted from `/etc/xdg/autostart/imsd-dialerd.desktop` in
-place of plasma-dialer's `modem-daemon`, whose autostart the package hides
-through `/etc/skel/.config/autostart/org.kde.modem.daemon.desktop`);
-`imsd-ofonod` runs as root on the system bus (`imsd-ofonod.service`,
-`Conflicts=ofono.service`). Both consume the frozen ABI and add nothing to it.
+On the system bus, compatible ModemManager builds can route IMS calls
+through the optional voice provider (§8.2). Keep the desktop's normal
+ModemManager integration enabled.
 
 ### 7.2 Bring-up
 
@@ -1904,10 +1887,8 @@ configures the muxed netdev. Idempotent; a non-zero exit fails the unit.
   changes nothing here (before 1.0.0 the apk's drop-in made it the switch for
   the whole unit, §9.2). imsd reads the key, logs `idle: …` and exits 0;
   `Restart=on-failure` leaves a clean exit alone, so the unit stays inactive
-  until the next boot, a `systemctl start imsd` or a start of `imsd-ofonod`,
-  whose `Wants=imsd.service` starts an idle imsd again (the Phosh image: an
-  `imsd-ofono` upgrade, its own restart after a crash) — one attempt per
-  boot, or per such start. What is not a fact keeps the retry: ten failures
+  until the next boot or a manual `systemctl start imsd`. Transient
+  failures still retry. For example, ten failures
   without coverage — the network found only at the end or lost on the way —
   exit 1 like a disabled radio, as do a SIM still waiting for its PIN (the
   modem `locked`), a modem whose final profile list has no ims APN (the
@@ -2048,7 +2029,7 @@ The policy, with its constants:
 | `Retry-After` | Always wins over a shorter wait, honoured up to an hour (`RetryAfterMax`, the schedule's longest wait); a longer one is cut to an hour and the refusal heard again then. On a refused fresh attempt it replaces the schedule's wait, shorter or longer, never below 30 s (`FreshDelayMin`). |
 | A 403 | A refusal like the others: never hammered (the schedule), never abandoned (a SIM that is unbarred registers within the hour). |
 | The old registration is gone | A 403 once a fresh registration is due, a fresh attempt that got past the SA setup, a binding the network terminated (reg-event), an older address that left the netdev, or a bring-up whose resume failed while a fresh registration follows (with no fresh target a resumable pair whose attempt failed is kept for the restart; a pair nothing can resume — given up or written off by the engine, its address off the link, no state file, a file another attempt left behind or whose identity fails the check, left untried by `RESUME=0` — is written off and taken out of the kernel, §7.2 step 1): no reconnect over the old SA from then on. Otherwise the existing SA is still retried on the reconnect back-off while a fresh registration is deferred. |
-| A `Dial` while unregistered | Brings the next recovery step forward (the reconnect, or the fresh attempt once it is due) — never a wait the network imposed (a `Retry-After`, or the schedule after a refused or throttled fresh attempt). imsd-ofonod refuses a `Dial` then and imsd-dialerd lists no modem. |
+| A `Dial` while unregistered | Brings the next recovery step forward (the reconnect, or the fresh attempt once it is due) — never a wait the network imposed (a `Retry-After`, or the schedule after a refused or throttled fresh attempt). |
 | Success | Resets everything. |
 
 The network's waits are **holds**, and a restart of imsd (an upgrade restarts
@@ -2134,8 +2115,8 @@ with it.
 ### 7.5 Upgrades and the 0.3.9 hand-over
 
 An apk upgrade (or an `apk add` of a package whose daemon an `apk del` left
-running) restarts `imsd` and `imsd-ofonod` once the transaction is done: the
-packages' `post-upgrade`/`post-install` scripts mark the units
+running) restarts `imsd` once the transaction is done. The package's
+`post-upgrade`/`post-install` scripts mark the unit
 `needs-restart` (`systemctl set-property … Markers=+needs-restart`, after a
 `daemon-reload` when the unit is not-found because its file was just
 reinstalled) and pmOS's systemd trigger runs `enqueue-marked`. A call in
@@ -2146,19 +2127,7 @@ stops at bring-up with the spelling to use (§7.2 step 3). A stopped unit
 keeps no marker and `enqueue-marked` leaves it stopped (dev phone, systemd
 262~rc3, 2026-10-03) — so a phone that never had `/etc/imsd.env` (the unit
 never started before 1.0.0) keeps its stopped unit through the upgrade and
-starts at its next boot, registering where §7.3's rule lets it — unless `imsd-ofonod`
-runs there (the Phosh image, `imsd-ofono`): the upgrade restarts that daemon,
-and its `Wants=imsd.service` starts imsd at once (`enqueue-marked` queues the
-marked unit's try-restart, systemd collapses it to a restart for a running
-unit, and a restart job pulls in a start job for each `Wants=` — systemd
-262~rc3, `job_type_collapse` and `transaction_add_job_and_dependencies`; dev
-phone 2026-10-11: a stopped imsd was started in the same second an
-`imsd-ofonod` restart began, two seconds after it had been stopped, and
-resumed) — without waiting for it:
-since 1.0.0 `imsd-ofonod.service` has no `After=imsd.service` (that restart
-would otherwise wait behind the ims PDN bring-up — the whole `ExecStartPre`, up to `TimeoutStartSec=900`), so GNOME
-Calls' backend starts at once and republishes when imsd's name appears (`OnImsdAppeared`; dev
-phone 2026-10-12, bench 30).
+starts at its next boot, registering where §7.3's rule lets it.
 
 A daemon older than 0.3.10 kept its bring-up throttle wait in memory only, so
 the restart registered fresh at once instead of waiting the schedule out.
@@ -2198,7 +2167,7 @@ sent, emit this D-Bus state change, arm this deadline). States and reasons are t
 `outgoing` / `incoming` / `accepted` / `local-hangup` / `remote-hangup` /
 `refused-or-busy` / `error`.
 
-The experimental provider also tracks local hold (§8.1). On an established
+The experimental provider also tracks local hold (§8.2). On an established
 ordinary call, a re-INVITE offers the negotiated codec and local port with
 `sendonly` for hold or `sendrecv` for resume (RFC 3264 §8.4). Only one offer
 may be outstanding. A compatible hold answer stops the media process and
@@ -2580,7 +2549,6 @@ packet with single spaces between fields and no line ending or NUL.
 | `/run/imsd.env` | `ims-pdn-up.sh` | `DEV=`, `LOCAL=` of the connected PDN, `MM_MODEM_PATH=` for the optional provider, `PCSCF_DISCOVERED=` the IPv6 addresses of the PCO's P-CSCF list in the modem's order, at most eight (IPv4 entries and names are dropped; empty when the PCO gave no IPv6 P-CSCF, when discovery did not run or failed, or when `PCSCF=` is set), `PCSCF_DISCOVERY=found|none|failed|skipped` (how the list came to be: the PCO's answer, the reader's failure, or discovery not run); or `IMSD_IDLE=no-sim` / `no-ims-pdn` alone when the bring-up found nothing to do (§7.3; the daemon decides the dead end after the PDN is up itself) |
 | `/run/imsd.holds` (`HOLDS_FILE`) | imsd, `imsd-handover.sh` | the network's holds, the schedule's place and the reducer's refusal count (§7.4) |
 | `/run/imsd.handover` | `imsd.post-upgrade` | the InvocationID of the daemon an upgrade replaces, written when no holds file exists (§7.5); consumed by `imsd-handover.sh` |
-| `/run/imsd-ofonod.started` | `imsd-ofono-restart-calls.sh` | marker: imsd-ofonod has started once since boot |
 | `/var/lib/imsd/imsreg.state` (`STATE_FILE`) | imsd | the registration context for a warm resume |
 | `/var/lib/imsd/*.stats`, `*.rtp`, `*.raw` | imsd, imsd-media | per-call media stats, raw RTP (`RTP_DUMP`), SIP dumps (`DUMP_SIP`; mode 0600 — they carry the IMSI/MSISDN) |
 | `/var/lib/imsd/sms-tpmr` | imsd | the next TP-MR, one decimal number, written when a message's segments take their TP-MRs (§7.9) |
@@ -2887,7 +2855,7 @@ Y` (the configured address or the first discovered), `wrote
 /run/imsd.env: DEV=… LOCAL=… PCSCF_DISCOVERED=… PCSCF_DISCOVERY=…`,
 `nftables: opened protected ports 45061-45062 on qmapmux*` and `nftables:
 accepting ESP on qmapmux*` where the script inserted the rule —,
-`imsd-handover: …`, `imsd-ofono-restart-calls: …`.
+`imsd-handover: …`.
 
 ### 7.9 SMS over IP (TS 24.341)
 
@@ -3379,8 +3347,7 @@ inhibitors that began there would not be ended by imsd.
 ### 8.1 `net.catcrafts.IMS1` (frozen)
 
 Object `/net/catcrafts/IMS1`, interface `net.catcrafts.IMS1`. The ABI is
-frozen — the two translation daemons depend on it, and a new desktop needs a
-new translation daemon, not a change here.
+frozen. The ModemManager provider has its own interface (§8.2).
 
 | Member | Signature |
 |---|---|
@@ -3403,7 +3370,7 @@ bypass of `net.catcrafts.IMS1.Voice`. Since 1.2.0 a second interface,
 `net.catcrafts.IMS1.Messaging`, lives on the same object (§8.4); this one
 is unchanged by it.
 
-#### Experimental ModemManager voice provider
+### 8.2 Experimental ModemManager voice provider
 
 `MM_IMS_PROVIDER=1` adds a separate name and interface
 `org.freedesktop.ModemManager1.IMSProvider` at
@@ -3435,93 +3402,20 @@ either name ends the session before a replacement can reuse the path.
   acknowledging. The IMS1 table and signals keep their original
   vocabulary and show the established call as active throughout.
 
-### 8.2 Plasma Mobile (`imsd-dialerd`)
+### 8.3 Session-bus development check
 
-A drop-in for plasma-dialer's `modem-daemon`, owning the same session-bus
-names and objects (`org.kde.telephony.CallUtils` at
-`/org/kde/telephony/CallUtils/tel/mm`, likewise `DeviceUtils` and
-`UssdUtils`; the `/tel/mm` suffix is hard-coded in plasma-dialer's QML plugin
-and kde-telephony-daemon — keep it). plasma-dialer, kde-telephony-daemon and
-spacebar run unmodified. ABI details verified against plasma-dialer 6.7.3 are
-in the header of `implementations/dialerd.cpp` (`CallData` marshalled as a
-struct wrapping `a{sv}`, struct-wrapped int32 enums in MMCallState numbering,
-an empty callUni meaning the active call, `callsChanged` with the full vector
-on every add/delete). It lists no modem while imsd is unregistered.
-
-### 8.3 GNOME Calls, Phosh, GNOME Mobile (`imsd-ofonod`)
-
-Presents imsd as an oFono modem: `org.ofono` with a `Manager` at `/`, one
-`Modem` + `VoiceCallManager` at `/imsd`, and a `VoiceCall` object per live
-call — what GNOME Calls' bundled `ofono` provider plugin drives; Calls, Phosh
-and GNOME Shell run unmodified. `org.ofono` is the seam because it is the
-only one a third party can implement: `org.gnome.Calls.Call` is what Calls
-*exports* so a shell can observe and control a call that already exists
-(Accept, Hangup, SendDtmf, Silence — no Dial), and Phosh consumes it from
-Calls — its call UI needs nothing extra once Calls has a working origin;
-Calls' own backends are libpeas provider plugins (`mm`, `ofono`, `sip`,
-`dummy`) against private headers no distro installs.
-Consumer-shaped details verified against calls 50.0 are in the header of
-`implementations/ofonod.cpp`. Verified on a Fairphone 6 (postmarketOS,
-dbus-broker) with GNOME Calls 50.0: outgoing and incoming calls with audio
-both ways, answered and hung up through `org.gnome.Calls.Call` — the surface
-Phosh drives. The answered calls predate the polkit gate (§5).
-
-Setup: `apk add imsd-ofono` enables `imsd-ofonod.service` by preset and ships
-a gschema override setting `org.gnome.Calls autoload-plugins` to `['ofono']`
-(the per-user equivalent is `gsettings set org.gnome.Calls autoload-plugins
-"['ofono']"`). Drop `mm` rather than adding `ofono` alongside it: the
-ModemManager provider would offer the modem's CS voice path as a second
-origin, and on a phone whose voice path is imsd that origin carries no audio.
-Never run it beside a real `ofonod` (one name, one owner;
-the unit has `Conflicts=ofono.service` and the daemon exits if it loses the
-name). Running `imsd-dialerd` at the same time is fine (different bus,
-different consumer). One dbus-broker
-detail is load-bearing and lives in `packaging/org.ofono.conf`: dbus-broker
-checks a broadcast against the sender's send policy for every name the
-receiver owns, so root (imsd) must be allowed `send_destination="org.ofono"`
-or imsd's call signals never reach the daemon.
-
-Known gaps, all inherited rather than introduced:
-
-- USSD is refused with `org.ofono.Error.NotSupported` and not advertised in
-  the modem's `Interfaces`: the IMS stack has no USSD path.
-- No hold, multiparty, transfer or call waiting (`org.ofono.Error.NotImplemented`):
-  imsd is a single-call stack.
-- Per-call caller-ID withholding is refused rather than silently ignored:
-  imsd cannot honour a CLIR request, and failing is safer than dialling with
-  the caller ID exposed.
-- Phosh's emergency-call screen lists nothing: `imsd-ofonod` publishes
-  `org.ofono.VoiceCallManager.EmergencyNumbers` (112, 911, plus
-  `EMERGENCY_NUMBERS`), oFono's standard place for it, but Calls' ofono
-  provider never reads it: it makes no `GetProperties` call on the VoiceCallManager
-  and returns NULL for the origin's `emergency-numbers`, which is what
-  `org.gnome.Calls.EmergencyCalls.GetEmergencyContacts` is built from (the
-  ModemManager provider fills its equivalent via
-  `mm_sim_dup_emergency_numbers()`). An upstream fix would close this.
-  Dialling an emergency number from the dialpad is unaffected — that reaches
-  imsd's own classifier.
-- Restarting `imsd-ofonod` restarts GNOME Calls with it: when the modem's
-  `VoiceCallManager` interface goes away and comes back, Calls 50.0 adds a
-  new origin but leaves the old origin's `CallAdded` handler connected, so
-  after one such cycle every call is added twice, and after a few the stale handler runs on
-  freed memory and Calls dies with SIGBUS in `g_hash_table_lookup` (measured
-  on the FP6). Calls-side; an upstream fix belongs in
-  `plugins/provider/ofono/calls-ofono-provider.c`. To keep imsd's own
-  restarts and registration drops from triggering it, the
-  `VoiceCallManager` interface is listed permanently (`Online`
-  tracks registration; `Dial` fails with "imsd is not registered" / "imsd is
-  not running"), and only this daemon's own restart cycles the origin — after
-  which Calls dials nothing until it restarts, so the unit's `ExecStartPost`
-  (`imsd-ofono-restart-calls.sh`) restarts the Calls daemon of every user
-  running one. The first start since boot leaves a running Calls alone.
-
-Development without a phone or root (crafter-build's binaries run inside the
-sandbox: §4.1):
+Run the daemon on a private session bus for a local API check without
+a modem, root or polkit. The ModemManager provider is disabled in this mode.
 
 ```sh
-./bin/imsd-*/imsd --session &            # imsd's ABI on the session bus
-./bin/imsd-ofonod-*/imsd-ofonod --session
-busctl --user call org.ofono / org.ofono.Manager GetModems
+dbus-run-session -- sh -ec '
+    IMSD_BACKEND=qmi ./bin/imsd-*/imsd --session &
+    pid=$!
+    trap "kill $pid 2>/dev/null || true" EXIT
+    gdbus wait --session --timeout 5 net.catcrafts.IMS1
+    gdbus call --session --dest net.catcrafts.IMS1 \
+        --object-path /net/catcrafts/IMS1 --method net.catcrafts.IMS1.GetCalls
+'
 ```
 
 ### 8.4 `net.catcrafts.IMS1.Messaging` (since 1.2.0)
@@ -3572,9 +3466,8 @@ a crafter-build binary cross-compiled per §4.2 (bundled by
 `packaging/make-bin-tarball.sh` together with the units, scripts and
 policies) into the apks CI publishes. `pkgver` is taken from the `Version`
 constant in `implementations/main.cpp` by `build-package.sh`.
-Subpackages: `imsd-ofono` (the GNOME Calls backend, opt-in) and
-`imsd-systemd` (the unit files; `install_if` systemd — ordered after
-`imsd-ofono` because `systemd()` amoves all of `usr/lib/systemd/system`).
+The `imsd-systemd` subpackage ships the unit file and installs automatically
+on systems with systemd.
 There is no from-source recipe: a build needs crafter-build (§4.1).
 
 It declares `provides="81voltd=$pkgver-r$pkgrel"`: this satisfies
@@ -3594,33 +3487,16 @@ the P-CSCF comes from the PDN's PCO, so the unit starts on every phone with
 the package — installing it and inserting a SIM is the opt-in; the file holds
 overrides only — and a phone with nothing to do (no SIM, no ims PDN from the
 network, no P-CSCF in the PCO and nothing to resume) exits cleanly and stays
-inactive (§7.3)
-rather than failing and restarting. `systemctl mask --now imsd` opts out: a
-plain `disable` removes only the [Install] links, and `imsd-ofonod`'s static
-`Wants=imsd.service` (the Phosh image) pulls a disabled imsd back in at every
-boot and at its every restart (dev phone 2026-10-11, the fp6 journal's
-`2026-10-11-0400-bench-kpn` capture: an `imsd-ofonod` restart started a
-stopped and, in the control run, a disabled imsd); the mask
-held through an `imsd-ofonod` restart and a reboot on the dev phone
-(2026-10-11). `systemctl unmask imsd` opts back in. `imsd-ofonod` does not
-wait for imsd (no `After=imsd.service` since 1.0.0, §7.5).
-Until 0.3.12 the apk shipped a drop-in `ConditionPathExists=/etc/imsd.env`;
-the upgrade removes it, and an upgraded phone that never had the file starts
-imsd at its next boot — or during the upgrade itself where `imsd-ofonod`
-runs (§7.5) — and registers where §7.3's rule lets it. `imsd-ofonod.service` is enabled the same way by
-`imsd-ofono`.
-The preset, the `multi-user.target.wants` link and the drop-in no longer
-shipped are the apk's doing (`APKBUILD.binary`'s `package()`); the idle, the
-`Wants=` pull-in and the opt-out are the bring-up script's and the daemon's,
-systemd's and the admin's.
-The main package hides kde-telephony's `modem-daemon` autostart for accounts
-created after it is installed (`/etc/skel/.config/autostart/org.kde.modem.daemon.desktop`)
-because `imsd-dialerd` owns those names.
+inactive (§7.3). Use `systemctl mask --now imsd` to opt out and
+`systemctl unmask imsd` to opt back in.
+Until 0.3.12 the apk shipped a drop-in `ConditionPathExists=/etc/imsd.env`.
+The upgrade removes it. A phone without that file can now start imsd on
+the next boot. The package leaves desktop telephony settings untouched.
 
 ### 9.3 Install scripts
 
-`imsd.post-upgrade`, `imsd-ofono.post-upgrade` and `imsd-systemd.post-upgrade`
-mark their units `needs-restart` (§7.5); `imsd.post-upgrade` also records the
+`imsd.post-upgrade` and `imsd-systemd.post-upgrade`
+mark the unit `needs-restart` (§7.5); `imsd.post-upgrade` also records the
 old invocation for the 0.3.9 hand-over. Each `*.post-install` is a symlink to
 its `post-upgrade`: `apk del` leaves the daemon running, so a later `apk add`
 is an upgrade for that daemon and apk runs post-install for it. A first
@@ -3638,7 +3514,7 @@ Crafter.Build Flatpak (`net.catcrafts.CrafterBuild//stable` from
 flatpak.catcrafts.net — the branch Crafter.Build publishes from its release
 tags, where `beta` follows every push to its master; the build log names its
 commit) and llvm/abuild, builds
-the sysroot, cross-compiles the five products, runs the suite natively inside
+the sysroot, cross-compiles the three executables, runs the suite natively inside
 the Flatpak, wraps the result with `APKBUILD.binary`, and the publish step
 uploads the apks to the Forgejo Alpine registry
 (`…/api/packages/Catcrafts/alpine/edge/fp6`) with `PACKAGE_TOKEN`. The
@@ -3688,14 +3564,12 @@ left out there:
 | `CODEC`, `OCTET_ALIGN`, `DTMF_PT`, `DTMF_RX_PT` | *(from the SDP)* | set by imsd from the SDP (`DTMF_PT`: the telephone-event payload type at the codec's clock the leg sends with, empty when none was negotiated; `DTMF_RX_PT`: a second number the leg takes events at — our own SDP's at that clock, or the answer's when the answer gave the audio our offer's number, §7.6); not configuration |
 | `MIC_SRC`, `PCM_DUMP` | *(unset)* | test seams (§5) |
 
-### 10.3 ims-pdn-up.sh and imsd-ofonod
+### 10.3 ims-pdn-up.sh
 
 `IMS_APN`, `IMS_IP_TYPE`, `IMS_PROFILE_ID`, `IMS_REG_TIMEOUT`, `PCSCF`,
 `IMSD_PCSCF` and `IMSD_ENV` (the configuration file's path, a bench seam) for
 the bring-up script (§7.3); `IMSD_IDLE` and `PCSCF_DISCOVERY` are the
-script's word to the daemon, not settings. `imsd-ofonod` reads `EMERGENCY_NUMBERS` (from
-`/etc/imsd.env` through its unit) and `IMSD_BUS=session|system` to override
-only the imsd side of its bus choice.
+script's word to the daemon, not settings.
 
 ## 11. Making changes
 
@@ -3741,7 +3615,7 @@ only the imsd side of its bus choice.
 
 ## 12. Security considerations
 
-- The opt-in provider (§8.1) relies on ModemManager's voice policy and
+- The opt-in provider (§8.2) relies on ModemManager's voice policy and
   the system bus restricting ownership of ModemManager's name. Every
   provider method requires the current unique owner. Do not rely on
   destination-name policy alone. The connection also owns the public
@@ -4110,10 +3984,8 @@ the related code.
   on the FP6, 2026-10-03: an `ExecStart` saw what its `ExecStartPre` had
   just written), and unquotes a quoted value — which is why the hand-over script
   takes `LOCAL` from its environment rather than parsing the files itself.
-- **GNOME Calls 50.0** crashes after an oFono origin withdraw/re-add cycle
-  and dials nothing after `org.ofono` restarts until it restarts itself.
 - **dbus-broker** checks broadcasts against the sender's send policy for
-  every name the receiver owns (the `org.ofono.conf` detail).
+  every name the receiver owns.
 - **The phone's wall clock reads 1970 until the first NTP sync**; anything
   that ages a journal line uses the monotonic or boot clock.
 - **KPN's EF_SMSP** (the dev phone's SIM, 2026-10-16): one record of 43

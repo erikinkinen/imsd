@@ -14,10 +14,8 @@ INVITEs on the protected-port listeners become ringing calls a dialer answers
 via Accept), spawn one imsd-media data-plane process per answered call, and
 since 1.2.0 send and take short messages over IMS (AGENTS.md §7.9: the SIP
 MESSAGE with an RP-DATA, the Messaging interface on the same object).
-GLib/GDBus lives only here and in ImsdBus (the polkit gate in front of call
-control and messaging, shared with imsd-ofonod) — the integration daemons imsd-dialerd and
-imsd-ofonod carry their own; every message, digest, SA command, and
-call-state decision comes from the GLib-free core.
+ImsdBus gates call control and messaging through polkit. The GLib-free
+core supplies messages, digests, SA commands and call-state decisions.
 
 Threads: a dedicated engine thread runs the SIP loop (blocking framed recv,
 protected-port listeners, media reaping, keepalive); the GLib main loop owns
@@ -3309,8 +3307,7 @@ private:
     }
 
     // Leave cleanly: nothing to do (§7.3); the
-    // unit stays inactive until the next boot, a `systemctl start imsd` or a
-    // start of imsd-ofonod (its Wants=imsd.service, the Phosh image).
+    // unit stays inactive until the next boot or a manual start.
     void RequestIdle(const std::string& why) {
         quit_.store(true);
         auto ev = std::make_unique<Event>();
@@ -4322,8 +4319,7 @@ int RunDaemon(bool session, imsd::Backend& backend, bool waitReady = false) {
     // The bring-up found nothing to do (IMSD_IDLE= in /run/imsd.env — the
     // script's arms: no SIM, a refused ims PDN): say so and
     // leave cleanly. Restart=on-failure leaves a clean exit alone, so the
-    // unit stays inactive until the next boot, a manual start or a start of
-    // imsd-ofonod (its Wants=imsd.service).
+    // unit stays inactive until the next boot or a manual start.
     if (std::string idle = EnvOr("IMSD_IDLE", ""); !bearer && !idle.empty()) {
         Log(std::format("idle: {} — nothing to do; systemctl start imsd when that changes",
                         idle == "no-sim" ? "no SIM" : idle == "no-ims-pdn" ? "no ims PDN from the network" : idle));

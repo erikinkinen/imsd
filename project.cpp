@@ -187,7 +187,7 @@ extern "C" Configuration CrafterBuildProject(std::span<const std::string_view> a
         pcscf.dependencies = { Core.get() };
         {
             std::array<fs::path, 0> ifaces = {};
-            std::array<fs::path, 1> impls = { "implementations/pcscf" };
+            std::array<fs::path, 1> impls = { "implementations/qcom/pcscf" };
             pcscf.GetInterfacesAndImplementations(ifaces, impls);
         }
         return pcscf;
@@ -205,10 +205,14 @@ extern "C" Configuration CrafterBuildProject(std::span<const std::string_view> a
     cfg.dependencies = { Core.get(), Bus.get() };
     {
         std::array<fs::path, 0> ifaces = {};
-        std::array<fs::path, 1> impls = { "implementations/main" };
+        std::array<fs::path, 2> impls = {
+            "implementations/main",
+            "implementations/process",
+        };
         cfg.GetInterfacesAndImplementations(ifaces, impls);
     }
 
+    cfg.compileFlags.push_back("-Iimplementations");
     ApplyGioFlags(cfg);
     cfg.linkFlags.push_back("-lpthread");  // std::thread engine loop
 

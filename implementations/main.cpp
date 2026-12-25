@@ -53,7 +53,14 @@ import std;
 import Imsd;
 import ImsdBus;
 
+#include "process.hpp"
+
 namespace {
+
+using imsd::EnvOr;
+using imsd::ProcResult;
+using imsd::RunCapture;
+using imsd::RunCmd;
 
 // ---- static config (env-overridable, same knobs as imsd.py) ---------------
 constexpr const char* Version = "1.2.7";
@@ -66,52 +73,11 @@ constexpr int PortUs = imsd::util::PortUs;
 constexpr int PortUcNext = imsd::util::PortUcNext;
 constexpr int InitPort = 5060;
 
-std::string EnvOr(const char* k, std::string d) {
-    const char* v = std::getenv(k);
-    return v ? std::string(v) : std::move(d);
-}
-
 std::string SelfDir;  // dir of argv[0], for locating imsd-media
 
 void Log(std::string_view m) { std::println("imsd: {}", m); std::fflush(stdout); }
 
 bool Is6(std::string_view a) { return a.contains(':'); }
-
-// ---- subprocess exec ------------------------------------------------------
-
-struct ProcResult { int rc = -1; std::string out; };
-
-// Run argv, capture stdout (stderr discarded), wait. No shell.
-ProcResult RunCapture(const std::vector<std::string>& argv) {
-    int pipefd[2];
-    if (pipe(pipefd) != 0) return {};
-    pid_t pid = fork();
-    if (pid == 0) {
-        dup2(pipefd[1], STDOUT_FILENO);
-        close(pipefd[0]); close(pipefd[1]);
-        int dn = open("/dev/null", O_WRONLY);
-        if (dn >= 0) { dup2(dn, STDERR_FILENO); close(dn); }
-        std::vector<char*> c;
-        for (auto& s : argv) c.push_back(const_cast<char*>(s.c_str()));
-        c.push_back(nullptr);
-        execvp(c[0], c.data());
-        _exit(127);
-    }
-    if (pid < 0) { close(pipefd[0]); close(pipefd[1]); return {}; }
-    close(pipefd[1]);
-    std::string out;
-    char buf[4096];
-    ssize_t n;
-    while ((n = read(pipefd[0], buf, sizeof buf)) > 0)
-        out.append(buf, static_cast<std::size_t>(n));
-    close(pipefd[0]);
-    int status = 0;
-    waitpid(pid, &status, 0);
-    return {WIFEXITED(status) ? WEXITSTATUS(status) : -1, std::move(out)};
-}
-
-// Run argv, discard output, return exit code.
-int RunCmd(const std::vector<std::string>& argv) { return RunCapture(argv).rc; }
 
 // argv as one journal line with key material (the "0x…" tokens) masked.
 std::string RedactKeys(const std::vector<std::string>& argv) {

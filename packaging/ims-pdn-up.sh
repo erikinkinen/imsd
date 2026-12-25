@@ -9,11 +9,10 @@
 # modem (imsd-pcscf) unless PCSCF= names one, and gives the configured or
 # the first discovered address (the daemon's fresh target) a host route —
 # never a default route (F15 below). Idempotent — safe to run when the PDN
-# is already up. Runs as
-# ExecStartPre of imsd.service, so imsd starts once the PDN exists — or once
-# this script has written IMSD_IDLE= and exited 0 with nothing to do, when
-# imsd logs the idle and exits cleanly (idle_exit below); a nonzero exit
-# fails the unit and systemd retries per Restart/RestartSec.
+# is already up.
+# imsd --service execs this script only for QMI. On success, exec the
+# normal daemon in the same process, without sourcing /run/imsd.env.
+# A manual invocation still only prepares the PDN.
 #
 # Configuration, via the unit's EnvironmentFile /etc/imsd.env (also read
 # directly so manual runs behave the same):
@@ -67,6 +66,16 @@ IMSD_ENV=${IMSD_ENV:-/etc/imsd.env}
 envval() {  # $1 = key — for manual runs; under systemd the vars are inherited
     sed -n "s/^$1=//p" "$IMSD_ENV" 2>/dev/null | tail -n1 | tr -d '"'
 }
+service=false
+if [ "${1-}" = --service ]; then
+    service=true
+    export IMSD_BACKEND=qmi
+fi
+start_daemon() {
+    "$service" || return 0
+    /usr/libexec/imsd-handover.sh || :
+    exec /usr/bin/imsd
+}
 # The MediaTek SoC bearer must live exactly as long as its owner in imsd.
 case "${IMSD_BACKEND-$(envval IMSD_BACKEND)}" in
     mtk-soc|mt6293) exit 0 ;;
@@ -82,8 +91,14 @@ REG_TIMEOUT=${IMS_REG_TIMEOUT:-$(envval IMS_REG_TIMEOUT)}
 REG_TIMEOUT=${REG_TIMEOUT:-300}
 
 # ---- wait for a modem (MM + modem firmware take a while after boot)
+MODEM=
+if "$service" && [ -n "${2-}" ]; then
+    MODEM=${2##*/}
+    case "$MODEM" in ''|*[!0-9]*) exit 2 ;; esac
+    [ "$2" = "/org/freedesktop/ModemManager1/Modem/$MODEM" ] || exit 2
+fi
 n=0
-while :; do
+while [ -z "$MODEM" ]; do
     MODEM=$(mmcli -L 2>/dev/null | sed -n 's,.*/Modem/\([0-9]*\).*,\1,p' | head -n1)
     [ -n "$MODEM" ] && break
     n=$((n + 1))
@@ -93,7 +108,7 @@ done
 log "modem $MODEM"
 
 # ---- nothing to do: a clean exit, not a retry loop. imsd reads IMSD_IDLE=
-# from /run/imsd.env, logs it and exits 0, which Restart=on-failure leaves
+# from /run/imsd.env, logs it and exits 0, which the service manager leaves
 # alone. The unit stays inactive until the next boot or a manual start.
 # Installing the package and inserting a SIM is the opt-in; no configuration
 # file changes what follows. The dead ends are facts: no SIM (the modem's
@@ -116,6 +131,8 @@ idle_exit() {  # $1 = key, $2 = log text
     log "$2"
     printf 'IMSD_IDLE=%s\n' "$1" > /run/imsd.env
     log "wrote /run/imsd.env: IMSD_IDLE=$1"
+    export IMSD_IDLE="${IMSD_IDLE-$1}"
+    start_daemon
     exit 0
 }
 sim_check() {
@@ -400,10 +417,7 @@ fi
 # read from the modem by imsd-pcscf: a QMI WDS client bound to this netdev's
 # mux data port — the binding ModemManager gives its own clients, and only
 # such a client is shown the call's settings. The list goes to imsd as
-# PCSCF_DISCOVERED= (its own name: this script inherits the previous run's
-# /run/imsd.env through the unit, so a stale discovered value must never
-# pass for the admin's PCSCF=, and it is never read from the environment
-# here). The PDN is brought up IPv6-only, so only IPv6 addresses are usable;
+# PCSCF_DISCOVERED=, separate from the admin's PCSCF= override. The PDN is brought up IPv6-only, so only IPv6 addresses are usable;
 # IPv4 ones and names are logged and dropped. Nothing usable is not this
 # script's failure, and PCSCF_DISCOVERY= in the hand-off tells the daemon
 # which kind it was: `none` — the PCO carried no IPv6 P-CSCF (the reader's
@@ -480,7 +494,7 @@ EOF
 esac
 
 # ---- hand the connected ims netdev, the PDN's own address and the
-# discovered P-CSCF list to imsd (imsd.service reads /run/imsd.env): the
+# discovered P-CSCF list to imsd (also written to /run/imsd.env): the
 # daemon carries no baked-in interface name and registers on the address
 # the network assigned — not on the kernel's temporary SLAAC address from
 # the RA, which the netdev lists first and which is deprecated after a day
@@ -496,7 +510,10 @@ esac
 # the idle) or the reader's failure (failed: exit 1, the restart runs
 # discovery again). The hand-off is written on every run.
 printf 'DEV=%s\nLOCAL=%s\nPCSCF_DISCOVERED=%s\nPCSCF_DISCOVERY=%s\n' "$IFACE" "$ADDR" "$DISCOVERED" "$DISCOVERY" > /run/imsd.env
+export DEV="${DEV-$IFACE}" LOCAL="${LOCAL-$ADDR}"
+export PCSCF_DISCOVERED="${PCSCF_DISCOVERED-$DISCOVERED}" PCSCF_DISCOVERY="${PCSCF_DISCOVERY-$DISCOVERY}"
 if [ "${MM_IMS_PROVIDER:-$(envval MM_IMS_PROVIDER)}" = 1 ]; then
+    export MM_MODEM_PATH="${MM_MODEM_PATH-/org/freedesktop/ModemManager1/Modem/$MODEM}"
     printf 'MM_MODEM_PATH=/org/freedesktop/ModemManager1/Modem/%s\n' "$MODEM" >> /run/imsd.env
 fi
 log "wrote /run/imsd.env: DEV=$IFACE LOCAL=$ADDR PCSCF_DISCOVERED=$DISCOVERED PCSCF_DISCOVERY=$DISCOVERY"
@@ -534,4 +551,5 @@ if nft list table inet filter >/dev/null 2>&1; then
         log "nftables: rule insert failed (continuing)"
     fi
 fi
+start_daemon
 exit 0

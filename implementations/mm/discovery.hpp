@@ -10,6 +10,14 @@ namespace imsd::mm {
 
 struct DiscoveryStopped {};
 
+enum class Backend { MediaTek, Qmi };
+struct Selection {
+    Backend backend;
+    std::string modem;
+};
+
+Selection DetectBackend(int stopFd, GDBusConnection* connection = nullptr);
+
 // SIGTERM can arrive on a GDBus worker. Disarm before closing the
 // descriptor and let any handler that already observed it finish.
 class DiscoveryWake {

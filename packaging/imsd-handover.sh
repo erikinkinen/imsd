@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 Catcrafts®
 #
-# ExecStartPre of imsd.service, after ims-pdn-up.sh: hand a daemon older
+# At the end of QMI setup: hand a daemon older
 # than 0.3.10 its bring-up throttle wait over. Such a daemon kept the wait
 # in memory only, so the restart an upgrade makes registered fresh at once
 # instead of waiting the schedule out. imsd.post-upgrade

@@ -1594,7 +1594,17 @@ ModemManager integration enabled.
 
 ### 7.2 Bring-up
 
-`imsd.service` runs two `ExecStartPre=` steps before the daemon:
+`imsd.service` starts `imsd --service` with optional settings from
+`/etc/imsd.env`. By default, `waiting for a supported modem` means that
+the daemon is subscribed to ModemManager changes. Selection requires a
+single modem with the supported MediaTek plugin and driver or a
+`qcom-soc` modem with a QMI port on `qrtr0`. The discovery tests
+exercise incomplete and ambiguous inventories without SIM or bearer I/O.
+An explicit `IMSD_BACKEND` can select either backend for diagnostics.
+
+`starting QMI setup` means that the service is about to exec the QMI
+script for the selected modem. The same PID continues through setup.
+`tests/Backend/test-service` checks the handoff with private command stubs.
 
 1. `/usr/libexec/ims-pdn-up.sh` brings the `ims` PDN up through ModemManager,
    reads the P-CSCF list the network put in the PDN's PCO (`imsd-pcscf`;
@@ -1606,17 +1616,17 @@ ModemManager integration enabled.
    and names dropped) and `PCSCF_DISCOVERY=` (how it came to be:
    found, none, failed or skipped, §7.3) — or `IMSD_IDLE=<reason>` alone when
    the bring-up found nothing to do (§7.3).
-2. `/usr/libexec/imsd-handover.sh` (`ExecStartPre=-`, failure-tolerant) hands
+2. `/usr/libexec/imsd-handover.sh` (failure-tolerant) hands
    a pre-0.3.10 daemon's throttle wait over (§7.5).
 
-The unit then reads `EnvironmentFile=-/run/imsd.env` and
-`EnvironmentFile=-/etc/imsd.env` (the admin's file wins) and starts
-`/usr/bin/imsd`. systemd reads those files anew for every command it spawns,
-so each `ExecStartPre=` already sees the values the previous one wrote.
-`TimeoutStartSec=900` covers the bring-up's worst case (a 2-minute modem wait,
-a 5-minute registration gate, connect retries). `Restart=on-failure`,
-`RestartSec=120`; `KillMode=mixed` with `TimeoutStopSec=10`; `StateDirectory=imsd`
-(`/var/lib/imsd`).
+The script exports the runtime values to the daemon without replacing
+admin settings, then execs `/usr/bin/imsd` in QMI mode. The service
+never sources a previous run's `/run/imsd.env`. It restarts on status
+1 (transient QMI failure) or 75 (discovery unavailable or clean loss of
+an established MediaTek registration), with a 15-second delay and up to
+three starts in five minutes. Status 78 ends a failed MediaTek attempt.
+`KillMode=mixed` and `TimeoutStopSec=360` allow pending bearer operations
+to finish. State and runtime directories are private, with core dumps off.
 
 The daemon's own bring-up (`BringUp()` in `main.cpp`):
 
@@ -1854,7 +1864,7 @@ noticed at the next recovery step, the refresh (every 1800 s on KPN's
 7200 s grant), whose
 re-REGISTER gets no reply and whose reconnect cannot bind the address (dev
 phone 2026-10-02, the ims bearer disconnected under a registered daemon:
-14 min from the disconnect to the exit). After `RestartSec` (120 s)
+14 min from the disconnect to the exit). After `RestartSec` (15 s)
 `ims-pdn-up.sh` runs again and imsd registers on the PDN's address (the
 same bench: a new prefix, `REGISTERED (fresh)` six seconds into the new
 start).
@@ -1888,7 +1898,7 @@ configures the muxed netdev. Idempotent; a non-zero exit fails the unit.
   SIM is the opt-in: `/etc/imsd.env` holds overrides only and its existence
   changes nothing here (before 1.0.0 the apk's drop-in made it the switch for
   the whole unit, §9.2). imsd reads the key, logs `idle: …` and exits 0;
-  `Restart=on-failure` leaves a clean exit alone, so the unit stays inactive
+  The service leaves a clean exit alone, so the unit stays inactive
   until the next boot or a manual `systemctl start imsd`. Transient
   failures still retry. For example, ten failures
   without coverage — the network found only at the end or lost on the way —
@@ -2409,8 +2419,9 @@ properties, unsafe names, PCM framing, stale data and disconnects.
 
 ### MediaTek SoC bearer ownership
 
-With `IMSD_BACKEND=mtk-soc` (legacy `mt6293`), both QMI pre-start scripts
-exit immediately. `mtk/platform.hpp` selects one verified profile for
+MediaTek selection (explicit `mtk-soc`, legacy `mt6293` or automatic)
+bypasses both QMI scripts. Its service waits for readiness, with the
+ModemManager provider enabled and an AES-CBC offer by default. `mtk/platform.hpp` selects one verified profile for
 the lifetime of the daemon. `mtk/mt6293.hpp` supplies the kernel
 driver, CCMNI layout, control path and management protocol. Both the
 `mtk-soc` plugin and the earlier `mtk` plugin require `mt6763-md1` in the
@@ -3547,9 +3558,8 @@ bump commit titled `imsd X.Y.Z` that changes only the `Version` constant.
 
 ## 10. Configuration reference
 
-Everything is environment variables. The packaged unit reads
-`/run/imsd.env` (from `ims-pdn-up.sh`) and then `/etc/imsd.env` (the user's,
-wins on conflict; optional since 1.0.0). The variables are user
+The packaged unit reads optional settings from `/etc/imsd.env`.
+On QMI, `ims-pdn-up.sh` supplies the remaining runtime values. The variables are user
 documentation: the tables are in the README.
 
 ### 10.1 imsd

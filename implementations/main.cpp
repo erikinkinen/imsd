@@ -24,6 +24,7 @@ reach the bus via g_idle_add, where the calls table + status snapshot live
 (touched only on the main thread). The Messaging interface's Subscribe keeps
 its subscriber set on the main thread too.
 
+  --service   detect the modem and prepare the matching backend
   --session   own the name on the session bus (development; no policy, no
               polkit)
   --check-usim   probe the MediaTek SoC plugin's USIM without sending a challenge
@@ -1526,11 +1527,11 @@ gboolean OnIdleEvent(gpointer data) {
         case Event::Type::Fatal:
             if (NativePdn) std::println(std::cerr, "imsd: IMS engine stopped with an error");
             Log(std::format("engine fatal: {} — exiting for systemd restart", ev->text));
-            FatalExit = true;   // non-zero exit, or Restart=on-failure never fires
+            FatalExit = true;   // non-zero exit, for QMI retry
             g_main_loop_quit(MainLoop);
             break;
         case Event::Type::Idle:
-            // nothing to do (§7.3): a clean exit, which Restart=on-failure
+            // nothing to do (§7.3): a clean exit, which systemd
             // leaves alone
             Log(std::format("idle: {} — nothing to do; systemctl start imsd when that changes", ev->text));
             g_main_loop_quit(MainLoop);
@@ -1604,7 +1605,7 @@ public:
         // default list). A name imsd cannot install is passed over with a
         // line.
         {
-            imsd::ipsec::EalgSetting ealg = imsd::ipsec::ParseEalgOffer(EnvOr("EALG", ""));
+            imsd::ipsec::EalgSetting ealg = imsd::ipsec::ParseEalgOffer(EnvOr("EALG", NativePdn ? "aes-cbc" : ""));
             for (const std::string& u : ealg.unknown) Log(std::format("EALG entry '{}' is not a cipher imsd can install; ignored", u));
             ealgOffer_ = std::move(ealg.ciphers);
         }
@@ -3297,7 +3298,7 @@ private:
         return true;
     }
 
-    // Leave through systemd (Restart=on-failure), which runs ims-pdn-up.sh
+    // Leave through systemd, which runs ims-pdn-up.sh
     // again and registers on the PDN's own address.
     void RequestRestart(const std::string& why) {
         quit_.store(true);
@@ -4318,7 +4319,7 @@ int RunDaemon(bool session, imsd::Backend& backend, bool waitReady = false) {
     auto* bearer = backend.Managed();
     // The bring-up found nothing to do (IMSD_IDLE= in /run/imsd.env — the
     // script's arms: no SIM, a refused ims PDN): say so and
-    // leave cleanly. Restart=on-failure leaves a clean exit alone, so the
+    // leave cleanly. The service leaves a clean exit alone, so the
     // unit stays inactive until the next boot or a manual start.
     if (std::string idle = EnvOr("IMSD_IDLE", ""); !bearer && !idle.empty()) {
         Log(std::format("idle: {} — nothing to do; systemctl start imsd when that changes",
@@ -4364,7 +4365,7 @@ int RunDaemon(bool session, imsd::Backend& backend, bool waitReady = false) {
     if (!session) LogAudioSession();
     imsd::bus::AuthorizeCalls = !session;
 
-    const bool provideVoice = !session && EnvOr("MM_IMS_PROVIDER", "0") == "1";
+    const bool provideVoice = !session && EnvOr("MM_IMS_PROVIDER", bearer ? "1" : "0") == "1";
     Engine engine(backend, provideVoice);
     engine.SetLocal(local);
     engine.SetDevMode(session);
@@ -4470,19 +4471,37 @@ int main(int argc, char** argv) {
         std::println("imsd {}", Version);
         return 0;
     }
-    std::string backend = EnvOr("IMSD_BACKEND", "qmi");
+    const bool service = argc == 2 && mode == "--service";
+    std::string backend = EnvOr("IMSD_BACKEND", service ? "auto" : "qmi");
+    std::string modem;
+    if (service) {
+        if (geteuid() != 0) return 2;
+        unsetenv("G_DBUS_DEBUG");
+        if (backend == "auto") {
+            std::println(std::cerr, "imsd: waiting for a supported modem");
+            try {
+                imsd::mm::DiscoveryWake wake;
+                auto selected = imsd::mm::DetectBackend(wake.Get());
+                backend = selected.backend == imsd::mm::Backend::MediaTek ? "mtk-soc" : "qmi";
+                modem = std::move(selected.modem);
+            } catch (const std::runtime_error&) {
+                std::println(std::cerr, "imsd: modem discovery unavailable");
+                return imsd::mm::Rediscover;
+            }
+        }
+    }
     NativePdn = imsd::mtk_soc::Backend(backend);
     const bool session = mode == "--session";
     const bool transport = mode == "--check-transport";
     const bool check = mode == "--check-bearer";
     const bool gen93 = mode == "--gen93";
-    const bool waitReady = mode == "--wait-ready";
+    const bool waitReady = mode == "--wait-ready" || (service && NativePdn);
     const auto autoAttach = EnvOr("MT6293_AUTO_ATTACH", "0");
     const bool probe = mode == "--check-usim";
     // GDBus message tracing would expose USIM challenges and session keys.
-    if (NativePdn || probe) unsetenv("G_DBUS_DEBUG");
+    if (!service && (NativePdn || probe)) unsetenv("G_DBUS_DEBUG");
     if (argc > 2 || (!NativePdn && backend != "qmi") ||
-        (argc == 2 && !(probe || (NativePdn ? transport || check || gen93 || waitReady : session)))) {
+        (argc == 2 && !(service || probe || (NativePdn ? transport || check || gen93 || waitReady : session)))) {
         std::println(std::cerr, "imsd: invalid backend or option");
         return 2;
     }
@@ -4514,11 +4533,22 @@ int main(int argc, char** argv) {
     // A closed media control pipe must return EPIPE to the engine.
     signal(SIGPIPE, SIG_IGN);
     if (probe) return imsd::mtk_soc::Card{}.Probe() ? 0 : 1;
+    if (service && !NativePdn) {
+        // Only QMI needs the legacy PDN setup. Keep the service PID across
+        // both execs and pass the selected object instead of looking up "any".
+        std::println(std::cerr, "imsd: starting QMI setup");
+        execl("/usr/libexec/ims-pdn-up.sh", "ims-pdn-up.sh", "--service", modem.c_str(), nullptr);
+        std::println(std::cerr, "imsd: QMI setup unavailable");
+        return 2;
+    }
     if (!NativePdn) {
         imsd::qcom::Backend qmi;
         return RunDaemon(session, qmi);
     }
 
+    // QMI exits 1 on transient bring-up errors. Never retry a failed
+    // MediaTek activation or incomplete cleanup through that path.
+    const int failure = service ? 78 : 1;
     signal(SIGTERM, RequestStop);
     signal(SIGINT, RequestStop);
     umask(0077);
@@ -4534,7 +4564,7 @@ int main(int argc, char** argv) {
         auto release = pdn.Release(rc == imsd::mm::Rediscover);
         if (release == imsd::mm::Release::Incomplete) {
             std::println(std::cerr, "imsd: IMS bearer cleanup incomplete");
-            return 1;
+            return failure;
         }
         if (check) pdn.VerifyIdle();
         if (release == imsd::mm::Release::Vanished)
@@ -4544,12 +4574,12 @@ int main(int argc, char** argv) {
             if (PendingStop.load()) return 0;
             std::println(std::cerr, "imsd: MT6293 IMS rediscovery requested");
         }
-        return rc;
+        return rc == 1 ? failure : rc;
     } catch (const imsd::mm::DiscoveryStopped&) {
         return 0;
     } catch (const std::exception&) {
         // Never forward subscriber data or unfiltered modem errors.
         std::println(std::cerr, "imsd: MT6293 IMS session failed");
-        return 1;
+        return failure;
     }
 }

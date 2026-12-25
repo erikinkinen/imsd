@@ -174,6 +174,9 @@ Connection PrivateBus() {
 
 struct Mock {
     std::atomic<const char*> plugin{"mtk-soc"}, driver{"mt6763-md1"};
+    std::atomic<const char*> port{"qrtr0"};
+    std::atomic<unsigned> portType{6};
+    std::atomic<bool> ambiguous{};
     Temp files;
     Connection client{nullptr, g_object_unref}, server{nullptr, g_object_unref};
     guint filter{};
@@ -262,6 +265,8 @@ struct Mock {
             ++reads;
             if (failInventory) return nullptr;
             if (missing) return g_variant_new_parsed("(@a{oa{sa{sv}}} {},)");
+            if (ambiguous) return g_variant_new_parsed("({%o: {%s: @a{sv} {}}, %o: {%s: @a{sv} {}}},)",
+                Modem, mm::Modem, "/org/freedesktop/ModemManager1/Modem/97", mm::Modem);
             return g_variant_new_parsed("({%o: {%s: @a{sv} {}}},)", Modem, mm::Modem);
         }
         if (method == "Introspect") {
@@ -322,6 +327,8 @@ struct Mock {
                         g_variant_unref);
                 GVariantDict fields;
                 g_variant_dict_init(&fields, props.get());
+                g_variant_dict_insert_value(&fields, "Ports", g_variant_new_parsed("[(%s, %u)]",
+                                                                                port.load(), portType.load()));
                 if (!noSlots) {
                     g_variant_dict_insert(&fields, "PrimarySimSlot", "u", primarySlot.load());
                     g_variant_dict_insert_value(&fields, "SimSlots",
@@ -696,7 +703,42 @@ void RecoveryTests() {
     std::puts("PASS MT6293 recovery eligibility, radio loss, owner and bus loss, stale handoff and unsafe rollback");
 }
 
+void BackendTests() {
+    for (bool qmi : {false, true}) {
+        mm::DiscoveryWake wake;
+        Mock mock(true);
+        mock.missing = true;
+        mock.noSim = true;
+        mock.plugin = qmi ? "qcom-soc" : "mtk-soc";
+        mock.driver = "unverified";
+        mock.port = "cdc-wdm0";
+        unsigned step{};
+        std::function<void()> tick = [&] {
+            switch (++step) {
+                case 1: Own(mock, true); return;
+                case 2: mock.missing = false; mock.ambiguous = true; break;
+                case 3: mock.ambiguous = false; break;
+                case 4: mock.port = "qrtr0"; mock.portType = 3; break;
+                case 5: mock.portType = 6; mock.driver = "mt6763-md1"; break;
+                default: throw std::logic_error("backend discovery stalled");
+            }
+            Notify(mock, mm::Modem, qmi ? "Ports" : "Drivers");
+        };
+        auto timer = g_timeout_add(250, Tick, &tick);
+        auto selected = mm::DetectBackend(wake.Get(), mock.client.get());
+        g_source_remove(timer);
+        Own(mock, false);
+        Check(step == 5 && selected.modem == Modem &&
+              selected.backend == (qmi ? mm::Backend::Qmi : mm::Backend::MediaTek),
+              "wrong or premature backend");
+        Check(!mock.create && !mock.attach && !mock.simReads && !mock.bad,
+              "backend discovery changed modem state");
+    }
+    std::puts("PASS late manager, missing and ambiguous modems, MediaTek driver and Qualcomm QRTR detection");
+}
+
 void DiscoveryTests() {
+    BackendTests();
     RecoveryTests();
     ModemRemovalTests();
     AttachmentTests();

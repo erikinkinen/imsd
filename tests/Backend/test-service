@@ -1,0 +1,105 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-only
+# Exercise the QMI hand-off without a modem, network privileges or system files.
+set -eu
+umask 077
+work=$(mktemp -d "$PWD/service.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+sed -e 's|/usr/libexec/|./bin/|g' -e 's|/usr/bin/|./bin/|g' \
+    -e 's|/proc/sys/|./sys/|g' -e 's|/run/imsd.env|./runtime.env|g' \
+    -e 's|/etc/imsd.env|./admin.env|g' \
+    "$(dirname "$0")/../../packaging/ims-pdn-up.sh" > "$work/setup"
+cd "$work"
+mkdir -p bin sys/net/ipv6/conf/qmapmux7
+for tool in cat grep head sed tail tr; do
+    ln -s "$(command -v "$tool")" "bin/$tool"
+done
+
+cat > bin/mmcli <<'EOF'
+#!/bin/sh
+echo "$*" >> queries
+case "$*" in
+    -L) echo /org/freedesktop/ModemManager1/Modem/0 ;;
+    '-m 17 -K')
+        if [ "${NO_SIM-}" = yes ]; then
+            echo 'modem.generic.state : failed'
+            echo 'modem.generic.state-failed-reason : sim-missing'
+        else
+            echo 'modem.generic.state : connected'
+            echo 'modem.generic.bearers.value[1] : /org/freedesktop/ModemManager1/Bearer/21'
+        fi ;;
+    '-b /org/freedesktop/ModemManager1/Bearer/21 -K')
+        echo 'bearer.status.connected : yes
+bearer.properties.apn : ims
+bearer.properties.ip-type : ipv6
+bearer.status.interface : qmapmux7
+bearer.ipv6-config.address : 2001:db8::7' ;;
+    *) exit 1 ;;
+esac
+EOF
+cat > bin/ip <<'EOF'
+#!/bin/sh
+echo "$*" >> routes
+if [ "$*" = '-d link show qmapmux7' ]; then echo 'rmnet mux_id 7'; fi
+EOF
+cat > bin/imsd-pcscf <<'EOF'
+#!/bin/sh
+echo "$*" >> discovery
+echo 2001:db8::1
+EOF
+cat > bin/imsd-handover.sh <<'EOF'
+#!/bin/sh
+echo handover >> started
+EOF
+cat > bin/imsd <<'EOF'
+#!/bin/sh
+echo "$IMSD_BACKEND $#" >> started
+echo "$DEV|$LOCAL|$PCSCF_DISCOVERED|$PCSCF_DISCOVERY|$MM_MODEM_PATH|$IMSD_IDLE" >> started
+exit 42
+EOF
+chmod +x bin/mmcli bin/ip bin/imsd*
+
+modem=/org/freedesktop/ModemManager1/Modem/17
+run_setup() {
+    selected=$1
+    shift
+    rm -f runtime.env started routes discovery queries
+    rc=0
+    env -i PATH="$PWD/bin" IMSD_BACKEND=auto IMS_PROFILE_ID=none MM_IMS_PROVIDER=1 \
+        "$@" /bin/sh ./setup --service "$selected" > log || rc=$?
+}
+check_daemon() {
+    test "$rc" = 42
+    grep -qx -- '-m 17 -K' queries
+    if grep -qx -- '-L' queries; then exit 1; fi
+    test "$(cat started)" = "handover
+qmi 0
+$1"
+}
+
+run_setup "$modem"
+check_daemon "qmapmux7|2001:db8::7|2001:db8::1|found|$modem|"
+test "$(cat discovery)" = '--mux 7 --timeout 10'
+grep -qx -- '-6 route replace 2001:db8::1/128 dev qmapmux7' routes
+grep -qx "MM_MODEM_PATH=$modem" runtime.env
+
+# The unit's explicit settings take precedence over generated defaults.
+run_setup "$modem" DEV=admin0 LOCAL=2001:db8::3 PCSCF=2001:db8::4 \
+    PCSCF_DISCOVERED=2001:db8::5 MM_MODEM_PATH="${modem%/*}/19"
+check_daemon "admin0|2001:db8::3|2001:db8::5|skipped|${modem%/*}/19|"
+test ! -e discovery
+grep -qx -- '-6 route replace 2001:db8::4/128 dev qmapmux7' routes
+
+run_setup "$modem" NO_SIM=yes
+check_daemon '|||||no-sim'
+test "$(cat runtime.env)" = IMSD_IDLE=no-sim
+test ! -e routes
+test ! -e discovery
+
+for invalid in /other/Modem/17 "${modem}x"; do
+    run_setup "$invalid"
+    test "$rc" = 2
+    test ! -e queries
+    test ! -e started
+done
+echo 'PASS QMI service selection, daemon hand-off, overrides, no SIM and invalid paths'

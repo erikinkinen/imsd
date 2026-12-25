@@ -25,10 +25,12 @@ Community members verified calls on the following upstream builds.
 
 ## What it needs
 
-By default imsd talks to the modem through ModemManager plus `qmicli` over QRTR, installs
-its security associations with `ip xfrm` and plays audio through PipeWire, so
-in practice: a Qualcomm modem on a mainline kernel with working
-WWAN/ModemManager integration, kernel ESP, PipeWire, systemd and polkit.
+The service uses ModemManager, kernel ESP, `ip xfrm`, PipeWire, systemd
+and polkit. On startup `imsd --service` watches ModemManager for a single
+supported modem. It checks the plugin and driver for MediaTek, or the
+`qcom-soc` plugin and QMI port `qrtr0` for Qualcomm. The latter requires
+`qmicli`. An empty, ambiguous or unsupported inventory leaves the daemon
+waiting for a change. Discovery does not request a bearer or wake the radio.
 
 ### MediaTek SoC
 
@@ -44,10 +46,9 @@ lacks that interface. The daemon owns the bearer, IPv6 configuration, P-CSCF rou
 and per-call RTP routing. The `net.catcrafts.IMS1` API remains available.
 This backend is experimental. End-to-end VoLTE calls still need verification.
 
-Set `IMSD_BACKEND=mtk-soc` in `/etc/imsd.env` before
-starting `imsd.service`. Use a service override with `TimeoutStopSec=360`
-for a pending Connect followed by Disconnect and DeleteBearer. Use
-`Restart=no` for a single attempt. Starting the service requests a live
+The service enables the ModemManager voice provider and offers AES-CBC
+on this backend by default. It allows up to 360 seconds for a pending
+Connect followed by Disconnect and DeleteBearer. Starting it requests a live
 IMS connection. It requires a single modem registered on LTE, a
 supported USIM and no call in progress. imsd reads the serving
 network from ModemManager and requests roaming permission for the IMS
@@ -62,8 +63,8 @@ per-subscription events must attribute the sole USIM detection to index
 zero. Older kernels provide totals only. Normal startup uses AT activation
 and leaves this transport unused.
 
-For a modem that appears after service startup, run `imsd --wait-ready`
-with `IMSD_BACKEND=mtk-soc`. The process waits for ModemManager, an unlocked SIM,
+The service uses the same readiness checks as a manual
+`IMSD_BACKEND=mtk-soc imsd --wait-ready`. It waits for an unlocked SIM,
 a registered LTE modem, the operator and the MtkIms interface.
 It rechecks readiness on D-Bus events and starts the normal connection
 automatically when eligible. A refused or unanswered USIM probe or
@@ -81,11 +82,10 @@ If radio power-off removes the modem while the
 manager is running, imsd checks the original manager for the modem and
 the separately exported bearer. Both paths must be gone for this
 recovery case. After loss of the manager or bus, the next pass must
-still verify that no IMS bearer is present. For bounded recovery,
-set `Restart=no`, `RestartForceExitStatus=75` and `RestartSec=15s` under
-`[Service]`, with `StartLimitIntervalSec=5min` and `StartLimitBurst=3`
-under `[Unit]`. This leaves a failed initial activation or a deliberate
-stop alone. The SIP engine keeps its existing refusal and delay policy.
+still verify that no IMS bearer is present. The unit waits 15 seconds before
+retrying and limits starts to three per five minutes. It leaves a failed
+initial activation, an incomplete cleanup or a deliberate stop alone.
+The SIP engine keeps its existing refusal and delay policy.
 
 Some modems stay on circuit-switched service until a client requests
 packet attachment. With `--wait-ready`, set `MT6293_AUTO_ATTACH=1` to
@@ -148,8 +148,9 @@ session and root.
 ### Experimental ModemManager voice provider
 
 With a ModemManager build that supports the experimental
-`org.freedesktop.ModemManager1.IMSProvider` interface, set
-`MM_IMS_PROVIDER=1` for `imsd.service`. A dialer can then use
+`org.freedesktop.ModemManager1.IMSProvider` interface, MediaTek enables
+the provider automatically. For QMI set `MM_IMS_PROVIDER=1` in
+`/etc/imsd.env`. A dialer can then use
 ModemManager's standard Voice and Call interfaces. ModemManager applies
 its voice authorization policy. Only its current system-bus owner can
 read the provider snapshots or request call control.
@@ -186,17 +187,17 @@ Configuration is environment variables in `/etc/imsd.env`, none are required.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `IMSD_BACKEND` | `qmi` | Select `qmi` or `mtk-soc`. The legacy name `mt6293` remains valid. |
+| `IMSD_BACKEND` | `auto` for the service, `qmi` for manual runs | Override detection with `qmi` or `mtk-soc`. The legacy name `mt6293` remains valid. |
 | `MT6293_AUTO_ATTACH` | `0` | With the MediaTek SoC backend and `--wait-ready`, set to `1` to request packet attachment on an eligible detached modem. |
-| `MM_IMS_PROVIDER` | `0` | Set to `1` to provide ordinary voice calls to a compatible ModemManager on the system bus. Disabled in `--session` mode. |
+| `MM_IMS_PROVIDER` | `1` on MediaTek, `0` on QMI | Set to `0` to disable or `1` to provide ordinary voice calls to a compatible ModemManager on the system bus. Disabled in `--session` mode. |
 | `MM_MODEM_PATH` | *(from the IMS bearer)* | ModemManager modem object path for the provider. The QMI service gets it from `ims-pdn-up.sh`. A manual QMI launch must supply it. The MediaTek SoC backend always uses the modem selected at bearer activation. |
 | `MT6293_RTP_POLICY` | `0` | Set to `1` to require local firewall approval, report media counters over the private connection and log numeric INVITE responses and the selected codec. |
 | `PCSCF` | *(the first of `PCSCF_DISCOVERED`)* | P-CSCF address (IPv6), exactly one — not a comma-separated list — in RFC 5952 §4 form (lowercase, leading zeros dropped, the longest zero run compressed, no brackets — what `ip` prints for a plain IPv6 address; an IPv4-mapped address only as hex, `::ffff:a00:1` — the dotted spelling RFC 5952 §5 and `ip` use for it is refused); upper case, leading zeros, an uncompressed run or brackets are refused at start with the spelling to use (in the packaged unit the bring-up script refuses brackets first, with the rule), a dotted-quad tail with the rule; before 1.0.0 an upper-case, zero-padded or uncompressed `PCSCF=` matched no SA in `ip xfrm`'s text and registered fresh at every restart — an upgraded phone with such a setting stops at start with the spelling to use. Set, it wins over `PCSCF_DISCOVERED`. It is where a fresh registration goes; a registration resumed from the kernel's SAs stays on the P-CSCF it was made to until its next fresh registration. With neither this nor `PCSCF_DISCOVERED` there is no fresh registration: a phone with nothing to resume idles (`idle: no P-CSCF …`), unless a resume failed with its pair still resumable, or the reader did not answer (`PCSCF_DISCOVERY=failed`): those exit non-zero for systemd's restart |
-| `PCSCF_DISCOVERED` | *(from the PDN's PCO)* | the IPv6 P-CSCF list the network put in the ims PDN's PCO, comma-separated in the order the modem reports it; the first entry `CanonicalIp6` accepts is used when `PCSCF` is unset. The packaged service gets it via `/run/imsd.env` from `ims-pdn-up.sh`, which reads it from the modem with `imsd-pcscf` (at most eight; it routes the first; imsd routes the P-CSCF it uses — the fresh target, the resumed SA peer — itself as well); entries `CanonicalIp6` does not read — an IPv4 address, a name, an IPv6 literal with a zone or a dotted-quad tail (an IPv4-mapped entry in hex only) — are ignored (logged by the engine when the daemon goes on to register); `PCSCF_DISCOVERY=found|none|failed|skipped` beside it says how the list came to be — `failed` (the reader did not answer) makes a daemon with nothing to resume exit 1 for the restart instead of idling. In `/etc/imsd.env` it is a bench seam |
+| `PCSCF_DISCOVERED` | *(from the PDN's PCO)* | the IPv6 P-CSCF list the network put in the ims PDN's PCO, comma-separated in the order the modem reports it; the first entry `CanonicalIp6` accepts is used when `PCSCF` is unset. The packaged service gets it from `ims-pdn-up.sh` on QMI, which reads it from the modem with `imsd-pcscf` (at most eight; it routes the first; imsd routes the P-CSCF it uses — the fresh target, the resumed SA peer — itself as well); entries `CanonicalIp6` does not read — an IPv4 address, a name, an IPv6 literal with a zone or a dotted-quad tail (an IPv4-mapped entry in hex only) — are ignored (logged by the engine when the daemon goes on to register); `PCSCF_DISCOVERY=found|none|failed|skipped` beside it says how the list came to be — `failed` (the reader did not answer) makes a daemon with nothing to resume exit 1 for the restart instead of idling. In `/etc/imsd.env` it is a bench seam |
 | `IMSD_PCSCF` | `/usr/libexec/imsd-pcscf` | the P-CSCF reader `ims-pdn-up.sh` runs — a bench seam (the mock bench's fake reader; a stub through a unit drop-in on the dev phone), from the environment |
 | `PCSCF_PORT` | `5060` | unprotected SIP port for the initial REGISTER |
-| `DEV` | `qmapmux0.0` | ims-PDN netdev; the packaged service passes the real one via `/run/imsd.env` |
-| `LOCAL` | *(auto)* | UE address (compared in RFC 5952 form). The packaged service gets the PDN address ModemManager assigned, via `/run/imsd.env` from `ims-pdn-up.sh`; a manual run prefers a global IPv6 on `DEV` that is neither temporary nor `dynamic` (RA-derived), then any non-temporary one, then the first (the kernel's temporary SLAAC address is listed first, and a registration bound to it is lost when the kernel retires it) |
+| `DEV` | `qmapmux0.0` | ims-PDN netdev; QMI setup exports the actual interface to the daemon |
+| `LOCAL` | *(auto)* | UE address (compared in RFC 5952 form). The packaged service gets the PDN address ModemManager assigned, from `ims-pdn-up.sh` on QMI; a manual run prefers a global IPv6 on `DEV` that is neither temporary nor `dynamic` (RA-derived), then any non-temporary one, then the first (the kernel's temporary SLAAC address is listed first, and a registration bound to it is lost when the kernel retires it) |
 | `USER_AGENT` | `imsd/<version>` | REGISTER User-Agent. Some networks fingerprint UAs; setting your device's stock build string reproduces the stock modem's registration exactly. Empty omits the header |
 | `ISIM` | `1` | `0` registers the names derived from the IMSI and answers the challenge in the USIM, as 1.2.2 did. By default a card that has an ISIM registers the identity the ISIM holds (its private identity, home domain and first public identity) and the ISIM is asked for the answer to the challenge; a card without one, or with one imsd cannot use, registers the derived names. The journal's `identity:` line says which. A registration that stands keeps the names it was made under, so a change of the setting shows after a reboot |
 | `STATE_FILE` | `/var/lib/imsd/imsreg.state` (root) / `$XDG_STATE_HOME/imsd/imsreg.state` | persisted registration context for warm resume |
@@ -204,7 +205,7 @@ Configuration is environment variables in `/etc/imsd.env`, none are required.
 | `RESUME` | `auto` | `0` forces a fresh registration (ignores a warm SA) where there is a fresh target; with none the untried pair is removed and the bring-up ends as AGENTS §7.2 (the daemon's own bring-up) step 1 says |
 | `REFRESH_INTERVAL` | *(auto)* | keepalive re-REGISTER period in s; default = half the granted expiry, clamped to [120, 1800] |
 | `CRLF_KEEPALIVE` | `0` | whole seconds between CRLF keepalives (RFC 5626 §4.4.1) on an idle TCP flow to the P-CSCF; `0` or an empty value sends none (until 1.2.3 imsd sent one every 30 s; AGENTS.md §13 has what that costs a phone). For a network that drops a flow it hears nothing on (AGENTS.md §7.2, the daemon's bring-up, step 5). Any other value that is no whole number of seconds is reported in the journal and sends none |
-| `EALG` | `aes-cbc,null` | the ESP ciphers offered, in order: a comma-separated list of `aes-cbc`, `null` (no encryption) and `des-ede3-cbc`; a name imsd cannot install is ignored with a journal line. From the 401's `Security-Server` list imsd selects the `ipsec-3gpp` mechanism the P-CSCF put the SPIs on when it is the only such entry and one of the offer, else the mechanism of the offer with the highest preference (the `q` of RFC 3329 §2.3.1), and takes the SPIs/ports from the entry carrying them (some cores list every mechanism they support and put the SPIs on the one they applied); when no entry matches, the P-CSCF's SPI-carrying entry is taken as listed (`hmac-md5-96`, an absent `ealg` = null) where imsd can install it, and the journal says so. The offer is logged at bring-up beside the SIP transport, the line, the selection and the SA parameters at every fresh registration |
+| `EALG` | `aes-cbc` on MediaTek, `aes-cbc,null` on QMI | the ESP ciphers offered, in order: a comma-separated list of `aes-cbc`, `null` (no encryption) and `des-ede3-cbc`; a name imsd cannot install is ignored with a journal line. From the 401's `Security-Server` list imsd selects the `ipsec-3gpp` mechanism the P-CSCF put the SPIs on when it is the only such entry and one of the offer, else the mechanism of the offer with the highest preference (the `q` of RFC 3329 §2.3.1), and takes the SPIs/ports from the entry carrying them (some cores list every mechanism they support and put the SPIs on the one they applied); when no entry matches, the P-CSCF's SPI-carrying entry is taken as listed (`hmac-md5-96`, an absent `ealg` = null) where imsd can install it, and the journal says so. The offer is logged at bring-up beside the SIP transport, the line, the selection and the SA parameters at every fresh registration |
 | `SIP_TRANSPORT` | `auto` | transport of the protected leg (the second REGISTER and everything after it): `tcp`, `udp`, or `auto` = TCP, falling back to a fresh registration over UDP when the P-CSCF leaves two TCP connects unanswered — but only on a phone that has never registered over TCP: once the state file records a TCP registration, a silent connect is treated as an outage, not a policy (delete the file or set `udp` to override, e.g. after a SIM change). The challenge (first REGISTER) is always UDP. Over UDP a REGISTER or INVITE larger than ~1.2 KB leaves as IPv6 fragments at the ims PDN's 1280-byte MTU (the journal says so once per flow); there are no SIP retransmission timers over UDP yet, so a lost datagram costs a timeout. The SAs, the listener and the firewall rule cover both transports |
 | `SMS_OVER_IMS` | `0` | `1` takes short messages over IMS (AGENTS.md §7.9): the REGISTER Contact advertises `+g.3gpp.smsip` and `net.catcrafts.IMS1.Messaging.Send` submits one; off, imsd does not advertise it and refuses `Send` (AGENTS.md §7.9 says how imsd answers a text the network sends anyway) |
 | `SMSC` | *(EF_SMSP)* | the service centre a submission is addressed to, in international form (`+31653131313`; spaces, dashes and dots dropped; a national or `00`-prefixed number, or a `*` or `#` in it, is refused at bring-up); unset, imsd reads the (U)SIM's EF_SMSP record 1. Without either, `Send` fails with the reason |

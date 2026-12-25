@@ -10,6 +10,7 @@ import std;
 
 #include "mm/discovery.hpp"
 #include "mm/bearer.hpp"
+#include "mtk/platform.hpp"
 
 namespace imsd::mm {
 
@@ -55,7 +56,7 @@ void Discovery::Signal(GDBusConnection*, const char*, const char*, const char*,
     // Ignore e.g. periodic SignalQuality updates while the SIM is absent.
     Value updates(g_variant_get_child_value(body, 1), g_variant_unref);
     Value invalid(g_variant_get_child_value(body, 2), g_variant_unref);
-    for (auto key : {"State", "AccessTechnologies", "Sim", "UnlockRequired", "Drivers", "Plugin",
+    for (auto key : {"State", "AccessTechnologies", "Sim", "UnlockRequired", "Drivers", "Plugin", "Ports",
                      "OperatorCode", "RegistrationState", "Calls", "EmergencyOnly", "Bearers",
                      "CurrentModes", "PacketServiceState", "Connected", "Interface", "Properties",
                      "ProfileId", "Ip4Config", "Ip6Config", "DisconnectRequest", "Suspended"}) {
@@ -102,6 +103,53 @@ void Discovery::Wait() {
     if (stopped_) throw DiscoveryStopped{};
     Check(!g_dbus_connection_is_closed(bus_));
     changed_ = false;
+}
+
+namespace {
+
+std::optional<Backend> Match(const Value& props) {
+    const auto plugin = Text(props, "Plugin");
+    GVariantIter iter;
+    const char* name;
+    auto drivers = Field(props, "Drivers", "as");
+    g_variant_iter_init(&iter, drivers.get());
+    while (g_variant_iter_next(&iter, "&s", &name))
+        if (mtk_soc::Supports(plugin, name)) return Backend::MediaTek;
+
+    // Both the card reader and the P-CSCF reader address QRTR node 0.
+    // An arbitrary USB QMI port cannot use that transport.
+    if (plugin != "qcom-soc") return {};
+    auto ports = Field(props, "Ports", "a(su)");
+    g_variant_iter_init(&iter, ports.get());
+    constexpr unsigned QmiPort = 6; // MM_MODEM_PORT_TYPE_QMI
+    unsigned type;
+    while (g_variant_iter_next(&iter, "(&su)", &name, &type))
+        if (type == QmiPort && std::string_view(name) == "qrtr0") return Backend::Qmi;
+    return {};
+}
+
+class Detector : private Client {
+public:
+    Selection Wait(int stopFd, GDBusConnection* connection) {
+        OpenBus(connection);
+        Discovery changes(bus_.get(), stopFd);
+        for (;;) {
+            try {
+                SelectModem(false);
+                auto backend = Match(Properties(modem_, Modem));
+                if (backend && Owner() == owner_) return {*backend, modem_};
+            } catch (const std::runtime_error&) {
+                // Owner, inventory and properties can appear independently.
+            }
+            changes.Wait();
+        }
+    }
+};
+
+} // namespace
+
+Selection DetectBackend(int stopFd, GDBusConnection* connection) {
+    return Detector{}.Wait(stopFd, connection);
 }
 
 } // namespace imsd::mm

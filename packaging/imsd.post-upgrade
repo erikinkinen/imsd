@@ -22,7 +22,7 @@
 # only, so a restart inside it registered fresh at once instead of
 # waiting the schedule out. Before marking, record the running
 # invocation in /run/imsd.handover: the next start (imsd-handover.sh, an
-# ExecStartPre after ims-pdn-up.sh) reads that invocation's last bring-up
+# at the end of QMI setup) reads that invocation's last bring-up
 # line once the daemon has stopped and hands what is left of its wait over
 # as imsd's holds file (on another address only the verdict that its
 # registration is gone). Read then, not here: a wait that ends between this

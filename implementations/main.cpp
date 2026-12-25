@@ -53,7 +53,7 @@ import std;
 import Imsd;
 import ImsdBus;
 
-#include "process.hpp"
+#include "qcom/backend.hpp"
 
 namespace {
 
@@ -118,7 +118,7 @@ void RemoveDeadPair(std::string_view local) {
     RunOwnXfrmDeletes(cmds);
 }
 
-// ---- small text extractors (401 header params, qmicli "completed:") -------
+// ---- small text extractors (401 and subscription header params) -------
 
 std::optional<std::string> QuotedAfter(std::string_view text, std::string_view key) {
     std::size_t at = text.find(key);
@@ -141,110 +141,9 @@ std::optional<long> IntAfter(std::string_view text, std::string_view key) {
     return v;
 }
 
-// value after "completed:" — integer or the hex ("AB:CD:..") token
-std::optional<long> CompletedInt(std::string_view out) {
-    return IntAfter(out, "completed: ");
-}
-std::optional<std::string> CompletedHex(std::string_view out) {
-    std::size_t at = out.find("completed:");
-    if (at == std::string_view::npos) return std::nullopt;
-    std::size_t i = at + 10;
-    while (i < out.size() && (out[i] == ' ' || out[i] == '\t')) i++;
-    std::size_t start = i;
-    auto ok = [](char c) {
-        return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') ||
-               (c >= 'a' && c <= 'f') || c == ':';
-    };
-    while (i < out.size() && ok(out[i])) i++;
-    if (i == start) return std::nullopt;
-    std::string s(out.substr(start, i - start));
-    std::string h;
-    for (char c : s) if (c != ':') h.push_back(static_cast<char>(std::tolower(c)));
-    return h;
-}
-
-// ---- the card, through qmicli's UIM logical channels ----------------------
-
-// A logical channel to one application of the card: opened on the
-// application's AID, closed when the object goes. Exchange sends one command
-// and returns the card's answer to it; Transmit also sends what the card asks
-// for after it (imsd::aka::ApduFollowUp, for an answer without data: GET
-// RESPONSE for '61 XX', a command without data again with the length a
-// '6C XX' names — two follow-ups at most) and returns the last answer.
-// nullopt when one of the exchanges
-// brought no answer with a status word back: qmicli printed none, or fewer
-// than two bytes.
-class UimChannel {
-public:
-    UimChannel(int slot, std::string_view aid) : slot_(slot) {
-        auto open = RunCapture({"qmicli", "-d", "qrtr://0", std::format("--uim-open-logical-channel={},{}", slot, aid)});
-        if (auto ch = CompletedInt(open.out)) channel_ = static_cast<int>(*ch);
-    }
-    UimChannel(const UimChannel&) = delete;
-    UimChannel& operator=(const UimChannel&) = delete;
-    ~UimChannel() {
-        if (channel_ >= 0) RunCapture({"qmicli", "-d", "qrtr://0", std::format("--uim-close-logical-channel={},{}", slot_, channel_)});
-    }
-    bool Open() const { return channel_ >= 0; }
-    int Number() const { return channel_; }
-    std::optional<imsd::aka::ApduAnswer> Exchange(std::string_view apdu) const {
-        auto r = RunCapture({"qmicli", "-d", "qrtr://0", std::format("--uim-send-apdu={},{},{}", slot_, channel_, apdu)});
-        auto hex = CompletedHex(r.out);
-        if (!hex) return std::nullopt;
-        auto bytes = imsd::util::FromHex(*hex);
-        if (!bytes) return std::nullopt;
-        return imsd::aka::ParseApduAnswer(*bytes);
-    }
-    std::optional<imsd::aka::ApduAnswer> Transmit(std::string apdu) const {
-        auto answer = Exchange(apdu);
-        for (int i = 0; answer && i < 2; i++) {
-            auto next = imsd::aka::ApduFollowUp(channel_, apdu, *answer);
-            if (!next) break;
-            apdu = std::move(*next);
-            answer = Exchange(apdu);
-        }
-        return answer;
-    }
-private:
-    int slot_;
-    int channel_ = -1;
-};
-
 // Whether two identities are the same three names.
 bool SameNames(const imsd::aka::Identity& a, const imsd::aka::Identity& b) {
     return a.impi == b.impi && a.domain == b.domain && a.impu == b.impu;
-}
-
-// The identity the card's ISIM application holds (TS 24.229 5.1.1.1A): the
-// private identity of EF_IMPI, the home domain of EF_DOMAIN and the public
-// identity of EF_IMPU's first record (GSMA IR.92 2.2.1), read over a logical
-// channel on the application with the commands that read two reporters'
-// cards (AGENTS.md §13); a SELECT's '61 XX' is taken for the file selected
-// and the control parameters it offers are not fetched, as there. nullopt,
-// with `why` saying what was missing, when it gives none.
-std::optional<imsd::aka::Identity> ReadIsimIdentity(int slot, const imsd::aka::IsimApp& app, const imsd::aka::Identity& derived, std::string& why) {
-    UimChannel ch(slot, app.aid);
-    if (!ch.Open()) { why = "no logical channel opened on it"; return std::nullopt; }
-    auto read = [&](std::uint16_t file, std::string_view name, bool record) -> std::optional<std::string> {
-        auto selected = ch.Exchange(imsd::aka::BuildSelectFileApdu(ch.Number(), file));
-        if (!selected) { why = std::format("{}: no answer with a status word to the SELECT", name); return std::nullopt; }
-        if (!imsd::aka::Selected(*selected)) { why = std::format("{}: the SELECT answered {}", name, selected->Status()); return std::nullopt; }
-        auto got = ch.Transmit(record ? imsd::aka::BuildReadRecordApdu(ch.Number(), 1) : imsd::aka::BuildReadBinaryApdu(ch.Number()));
-        if (!got) { why = std::format("{}: an exchange of the read brought no answer with a status word", name); return std::nullopt; }
-        if (!imsd::aka::HoldsRead(*got)) { why = std::format("{}: the read answered {}", name, got->Status()); return std::nullopt; }
-        auto value = imsd::aka::ParseIsimValue(got->data);
-        if (!value) why = std::format("{}: no value in the {} bytes read", name, got->data.size());
-        return value;
-    };
-    auto impi = read(imsd::aka::EfImpi, "EF_IMPI", false);
-    if (!impi) return std::nullopt;
-    auto domain = read(imsd::aka::EfDomain, "EF_DOMAIN", false);
-    if (!domain) return std::nullopt;
-    auto impu = read(imsd::aka::EfImpu, "EF_IMPU record 1", true);
-    if (!impu) return std::nullopt;
-    auto id = imsd::aka::IsimIdentity(derived, *impi, *domain, *impu);
-    if (!id) why = std::format("EF_IMPI '{}', EF_DOMAIN '{}' and EF_IMPU record 1 '{}' are no identity imsd can register", *impi, *domain, *impu);
-    return id;
 }
 
 // The UE address on the ims PDN when LOCAL is not given: a global IPv6 on
@@ -1630,7 +1529,7 @@ void PostEvent(std::unique_ptr<Event> ev) {
 // ================= engine ==================================================
 class Engine {
 public:
-    Engine() {
+    explicit Engine(imsd::Backend& backend) : backend_(backend) {
         // The P-CSCF a fresh registration goes to: PCSCF= when set, else the
         // first address the bring-up read from the PDN's PCO
         // (PCSCF_DISCOVERED=); no baked-in default — carrier infrastructure.
@@ -1651,9 +1550,9 @@ public:
             for (const std::string& r : rejected) Log(std::format("pcscf: PCSCF_DISCOVERED entry '{}' is not an IPv6 address; ignored", r));
         }
         pcscfPort_ = std::atoi(EnvOr("PCSCF_PORT", "5060").c_str());
-        dev_ = EnvOr("DEV", "qmapmux0.0");
+        dev_ = backend_.Interface();
         outDir_ = EnvOr("OUT_DIR", StateDir());
-        rtpPort_ = std::atoi(EnvOr("RTP_PORT", "50004").c_str());
+        rtpPort_ = backend_.MediaPort();
         precond_ = EnvOr("PRECOND", "0") == "1";
         // EALG: the ESP ciphers Security-Client offers, in the order
         // written (imsd::ipsec::ParseEalgOffer: with no cipher named, the
@@ -1976,6 +1875,7 @@ private:
     void SetTransport(Transport t) { transport_ = t; ctx_.transport = std::string(TransportName(t)); }
     std::vector<std::string> emergencyExtra_;
     int pcscfPort_ = 5060;
+    imsd::Backend& backend_;
     int rtpPort_ = 50004;
     bool precond_ = false;
     std::vector<std::string> codecs_;   // CODECS override; empty = defaults
@@ -2168,7 +2068,7 @@ private:
     // can outlast the sleep it ended: set every second, it stands again
     // within a second of that wake, for the sleep that may follow. Where there is an alarm the
     // sleep ends there, a lock logind had refused is asked for at its end (one held is kept), and the step goes
-    // on. A wait for a helper program (mmcli, qmicli, ip) has the alarm
+    // on. A wait for a helper program (modem or networking tools) has the alarm
     // that stood when it began, once. After the step
     // the loop's own arming takes over again (WakeDue).
     static constexpr double WakeNet = 30;
@@ -2226,51 +2126,13 @@ private:
     // before every REGISTER/INVITE-carrying step; on failure the previous
     // value (possibly empty = header omitted) stays.
     void RefreshPani() {
-        auto loc = RunCapture({"mmcli", "-m", "any", "--location-get"});
+        auto loc = backend_.ReadModem("--location-get");
         if (auto p = imsd::aka::ParsePani(loc.out)) ctx_.panInfo = *p;
     }
 
-    // ---- bring-up: warm resume if an SA + state file exist, else fresh ----
-    void BringUp() {
-        if (pcscfTarget_.contains(',')) throw std::runtime_error(std::format("PCSCF='{}' must be one address", pcscfTarget_));
-        // PCSCF= is accepted in one spelling only: the one `ip` prints (RFC
-        // 5952 — what the journal and `ip xfrm` show). Another spelling is
-        // refused with the one to use rather than normalised, so the bring-up
-        // script, which routes the value as typed, and the daemon agree on it.
-        if (std::string raw = EnvOr("PCSCF", ""); !raw.empty()) {
-            auto canon = imsd::util::CanonicalIp6(raw);
-            if (!canon || *canon != raw) throw std::runtime_error(std::format("PCSCF='{}' is not written as ip prints it; use PCSCF={}", raw, canon.value_or("<one bare IPv6 address, RFC 5952 form>")));
-        }
-        auto card = RunCapture({"qmicli", "-d", "qrtr://0", "--uim-get-card-status"});
-        auto sel = imsd::aka::ParseCardStatus(card.out);
-        if (!sel) throw std::runtime_error("no ready USIM found");
-        auto modem = RunCapture({"mmcli", "-m", "any"});
-        auto simPath = imsd::aka::ParsePrimarySimPath(modem.out);
-        if (!simPath) throw std::runtime_error("no primary SIM path");
-        auto siminfo = RunCapture({"mmcli", "-i", *simPath});
-        auto info = imsd::aka::ParseSimInfo(siminfo.out);
-        if (!info) throw std::runtime_error("SIM IMSI/operator not found");
-        derivedId_ = imsd::aka::MakeIdentity(info->imsi, info->mcc, info->mnc);
-        cardId_ = derivedId_;
-        simOperator_ = info->mcc + info->mnc;
-        ctx_.local = local_;
-        ctx_.ealgOffer = ealgOffer_;
-        SetTransport(transport_);
-        Log(std::format("SIP transport: {} ({})", TransportName(transport_), sipPolicy_));
-        if (crlfKeepalive_ > 0) Log(std::format("CRLF keepalive: every {} s on an idle TCP flow (CRLF_KEEPALIVE)", crlfKeepalive_));
-        {
-            std::string list;
-            for (const std::string& e : ealgOffer_) list += (list.empty() ? "" : ", ") + e;
-            Log(std::format("ESP ciphers offered: {}", list));
-        }
-        // USER_AGENT overrides (some networks fingerprint UAs — setting the
-        // stock firmware's build string gives oracle parity, journal/ims.md
-        // s53); USER_AGENT= (empty) omits the header.
-        ctx_.userAgent = EnvOr("USER_AGENT", std::format("imsd/{}", Version));
-        if (auto imei = imsd::aka::ParseEquipmentId(modem.out))
-            if (auto urn = imsd::aka::ImeiUrn(*imei)) ctx_.instanceId = *urn;
-        reg_.slot = sel->slot;
-        reg_.aid = usimAid_ = sel->aid;
+    void SelectApplication(const imsd::aka::SimSelection& sel, const std::optional<imsd::aka::IsimApp>& isim) {
+        reg_.slot = sel.slot;
+        reg_.aid = usimAid_ = sel.aid;
         // The identity so far is the one TS 23.003 derives from the IMSI,
         // the names of a UE without an ISIM (TS 24.229 5.1.1.1A). When the
         // card's ISIM gives an identity, that one is the card's and the
@@ -2285,12 +2147,49 @@ private:
         if (EnvOr("ISIM", "1") == "0") {
             Log("identity: derived from the IMSI (ISIM=0)");
         } else {
-            app = imsd::aka::ParseIsimApp(card.out, sel->slot);
+            app = isim;
             if (!app) Log("identity: derived from the IMSI (the card has no ISIM application)");
         }
         isimOwed_ = app && !TakeIsimIdentity(*app) ? app : std::nullopt;
+    }
+
+    // ---- bring-up: warm resume if an SA + state file exist, else fresh ----
+    void BringUp() {
+        if (pcscfTarget_.contains(',')) throw std::runtime_error(std::format("PCSCF='{}' must be one address", pcscfTarget_));
+        // PCSCF= is accepted in one spelling only: the one `ip` prints (RFC
+        // 5952 — what the journal and `ip xfrm` show). Another spelling is
+        // refused with the one to use rather than normalised, so the bring-up
+        // script, which routes the value as typed, and the daemon agree on it.
+        if (std::string raw = EnvOr("PCSCF", ""); !raw.empty()) {
+            auto canon = imsd::util::CanonicalIp6(raw);
+            if (!canon || *canon != raw) throw std::runtime_error(std::format("PCSCF='{}' is not written as ip prints it; use PCSCF={}", raw, canon.value_or("<one bare IPv6 address, RFC 5952 form>")));
+        }
+        auto subscription = backend_.Subscriber();
+        const auto& sel = subscription.usim;
+        const auto& info = subscription.sim;
+        const auto& imei = subscription.equipment;
+        derivedId_ = imsd::aka::MakeIdentity(info.imsi, info.mcc, info.mnc);
+        cardId_ = derivedId_;
+        simOperator_ = info.mcc + info.mnc;
+        ctx_.local = local_;
+        ctx_.ealgOffer = ealgOffer_;
+        SetTransport(transport_);
+        Log(std::format("SIP transport: {} ({})", TransportName(transport_), sipPolicy_));
+        if (crlfKeepalive_ > 0) Log(std::format("CRLF keepalive: every {} s on an idle TCP flow (CRLF_KEEPALIVE)", crlfKeepalive_));
+        {
+            std::string list;
+            for (const std::string& e : ealgOffer_) list += (list.empty() ? "" : ", ") + e;
+            Log(std::format("ESP ciphers offered: {}", list));
+        }
+        // USER_AGENT overrides (some networks fingerprint UAs — setting the
+        // stock firmware's build string gives oracle parity, journal/ims.md
+        // s53); USER_AGENT= (empty) omits the header.
+        ctx_.userAgent = EnvOr("USER_AGENT", std::format("imsd/{}", Version));
+        if (imei)
+            if (auto urn = imsd::aka::ImeiUrn(*imei)) ctx_.instanceId = *urn;
+        if (sel) SelectApplication(*sel, subscription.isim);
         ctx_.id = cardId_;
-        Log(std::format("SIM slot={} IMSI={} domain={}", sel->slot, info->imsi, ctx_.id.domain));
+        if (sel) Log(std::format("SIM slot={} IMSI={} domain={}", sel->slot, info.imsi, ctx_.id.domain));
         ctx_.smsOverIp = smsOverIp_;
         if (smsOverIp_) LoadSmsParameters();
         RefreshPani();
@@ -2549,7 +2448,7 @@ private:
     bool TakeIsimIdentity(const imsd::aka::IsimApp& app) {
         std::string state = app.state.empty() ? "unknown" : app.state;
         std::string why;
-        auto id = ReadIsimIdentity(reg_.slot, app, derivedId_, why);
+        auto id = backend_.ReadIsimIdentity(reg_.slot, app, derivedId_, why);
         if (!id) {
             Log(std::format("identity: derived from the IMSI: the ISIM application (state {}) gave none — {}", state, why));
             return false;
@@ -2944,28 +2843,12 @@ private:
     // card's USIM is asked, where 1.2.2 sent every challenge.
     std::optional<imsd::aka::AkaResult> Authenticate(std::span<const std::uint8_t> rand16, std::span<const std::uint8_t> autn16) {
         std::string what;
-        auto result = AkaIn(reg_.aid, rand16, autn16, what);
+        auto result = backend_.Authenticate(reg_.slot, reg_.aid, rand16, autn16, what);
         if (!result && reg_.aid != usimAid_) {
             Log(std::format("AKA: the ISIM application gave no result ({}); asking the USIM", what));
-            result = AkaIn(usimAid_, rand16, autn16, what);
+            result = backend_.Authenticate(reg_.slot, usimAid_, rand16, autn16, what);
         }
         if (!result) Log(std::format("AKA: no result ({})", what));
-        return result;
-    }
-
-    // One AUTHENTICATE in the application `aid` of the card in reg_.slot;
-    // `what` says why there is no result.
-    std::optional<imsd::aka::AkaResult> AkaIn(const std::string& aid, std::span<const std::uint8_t> rand16, std::span<const std::uint8_t> autn16, std::string& what) {
-        UimChannel ch(reg_.slot, aid);
-        if (!ch.Open()) { what = "no logical channel opened"; return std::nullopt; }
-        auto answer = ch.Transmit(imsd::aka::BuildAkaApdu(ch.Number(), rand16, autn16));
-        if (!answer) { what = "an exchange brought no answer with a status word"; return std::nullopt; }
-        auto result = imsd::aka::ParseAkaResponse(*answer);
-        if (!result) {
-            what = answer->data.empty() ? std::format("status word {}", answer->Status())
-                 : answer->data[0] == 0xDC ? std::string("a synchronisation failure, tag DC")
-                 : std::format("{} bytes that are no AKA result, status word {}", answer->data.size(), answer->Status());
-        }
         return result;
     }
 
@@ -3064,7 +2947,7 @@ private:
     // code does not know — counts as service: the network's silence, not
     // the phone's, is the default.
     bool PacketServiceUp() {
-        auto r = RunCapture({"mmcli", "-m", "any", "-K"});
+        auto r = backend_.ReadModem("-K");
         auto field = [&](std::string_view key) -> std::string {
             std::size_t at = r.out.find(key);
             if (at == std::string::npos) return {};
@@ -3564,8 +3447,7 @@ private:
             else if (!imsd::msg::ScPsi(a->Number(), ctx_.id.domain)) Log(std::format("sms: SMSC='{}' is not an international number (+ and digits); SMS over IP cannot submit", smscOverride_));   // the predicate the MESSAGE's target is built with: a '*' or '#' ForNumber dials is no service centre
             else { scAddress_ = *lv; smsc_ = a->Number(); Log(std::format("sms: service centre {} (SMSC=)", smsc_)); }
         } else {
-            auto r = RunCapture({"qmicli", "-d", "qrtr://0", "--uim-read-record=file=0x3F00-0x7FFF-0x6F42,record-number=1"});
-            auto p = imsd::sms::ParseSmsp(imsd::sms::ParseQmicliReadResult(r.out));
+            auto p = backend_.ReadSmsp();
             if (!p) Log("sms: no service centre: EF_SMSP record 1 unreadable or without one; SMS over IP cannot submit (SMSC= in /etc/imsd.env names one)");
             else if (!imsd::msg::ScPsi(p->scNumber, ctx_.id.domain)) Log(std::format("sms: EF_SMSP's service centre '{}' is not an international number (+ and digits); SMS over IP cannot submit (SMSC= in /etc/imsd.env names one)", p->scNumber));
             else {
@@ -3912,14 +3794,10 @@ private:
         Log(std::format("media {} pt={} octet={} -> [{}]:{}, telephone-event pt {}{}", leg.codec, leg.payloadType, leg.octetAlign, leg.remoteIp, leg.remotePort,
                         leg.dtmfPt ? std::to_string(*leg.dtmfPt) : std::string("none"),
                         leg.dtmfRxPt && leg.dtmfRxPt != leg.dtmfPt ? std::format(" (theirs {})", *leg.dtmfRxPt) : std::string()));
-        if (Is6(leg.remoteIp)) RunCmd({"ip", "-6", "route", "replace", leg.remoteIp, "dev", dev_});
-        else
-            RunCmd({"ip", "route", "replace", leg.remoteIp, "dev", dev_});
-        std::string outBase = std::format("{}/dialer_{}", outDir_, call_ ? call_->Uni() : std::string("x"));
-        std::vector<std::string> argv = {
-            mediaBin_, local_, std::to_string(rtpPort_), leg.remoteIp,
-            std::to_string(leg.remotePort), std::to_string(leg.payloadType),
-            "86400", outBase};
+        auto output = std::format("{}/dialer_{}", outDir_, call_ ? call_->Uni() : std::string("x"));
+        auto launch = backend_.PrepareMedia(leg, mediaBin_, local_, rtpPort_, output, quit_);
+        if (!launch) return;
+        auto& argv = launch->argv;
         AudioSession session;
         if (geteuid() == 0) {
             session = ResolveAudioSession();
@@ -4285,7 +4163,8 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    std::string dev = EnvOr("DEV", "qmapmux0.0");
+    imsd::qcom::Backend backend;
+    std::string dev = backend.Interface();
     std::string local = EnvOr("LOCAL", "");
     if (local.empty()) {
         if (auto l = DetectLocal(dev)) local = *l;
@@ -4322,7 +4201,7 @@ int main(int argc, char** argv) {
     if (!session) LogAudioSession();
     imsd::bus::AuthorizeCalls = !session;
 
-    Engine engine;
+    Engine engine(backend);
     engine.SetLocal(local);
     engine.SetDevMode(session);
     TheEngine = &engine;

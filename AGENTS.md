@@ -53,13 +53,17 @@ PipeWire. The verified device/carrier combinations are in the README.
 | `interfaces/Imsd-Engine.cppm` | `imsd::engine` — the decisions as pure reducers: `CallMachine` (one call's dialog, returning `Action`s for the shell), `RegRecovery` (the registration recovery policy, §7.4) and, since 1.2.0, SMS over IP (§7.9): `SmsOutbound` (one short message of ours on its way to the service centre, segment by segment, since 1.2.1 a segment that gets no answer, or an RP-ERROR with cause 41, sent once more with TP-RD set — TS 23.040 9.2.3.6 —, returning `SmsAction`s) and `OnSmsMessage` (what an inbound MESSAGE outside a call's dialog leads to: its final, the message or status report it delivered, the delivery report to send), and `RecentTransactions` (an inbound request's retransmission — the same Call-ID, CSeq and Via branch within 32 s (`TimerJ`), the branch being the value of the first `branch=` of its first Via row and a request with none or an empty one never matched — answered with the same final and not handled again) and, since 1.2.1, `RecentSubmissions` (the Call-IDs of the MESSAGEs our submissions went out in, an hour each, by which a submit report for one that is no longer in flight is known for ours — TS 24.341 5.3.1.2); `SameRecipient` and `StatusReportBook`, a status report's match to the message that asked for one — TP-MR and recipient — and its word for the whole message, with `SmsWordOrder`, the order of a message's words: the submission's first, a report's held until then (§7.9); `RunToken`, `SentSmsId` and `ReceivedSmsId`, the ids (§8.4); `StoredSms` with `FormatStoredSms`/`ParseStoredSms`, the record codec of the received-message store, and `StoredSmsBefore`, `List`'s order. Since 1.2.5 also `WakeAt`: when the phone has to be awake for imsd (§7.10). |
 | `interfaces/Imsd-Qmi.cppm` | `imsd::qmi` — the QMI WDS request bytes `imsd-pcscf` sends (Bind Mux Data Port, Set IP Family, Get Packet Service Status, Get Current Settings, Get Profile Settings), the message/TLV parser, the P-CSCF list readers (0x22 flag, 0x23 IPv4, 0x24 FQDN, 0x2E IPv6 — the last one libqmi does not model). |
 | `interfaces/ImsdBus.cppm` | `imsd::bus` — the polkit gate in front of call control and messaging (`Gated`'s `Action` parameter names the action), shared by imsd and imsd-ofonod. GLib, so outside `imsd-core`. |
+| `implementations/backend.hpp` | Daemon interface for subscriber identity, authentication, SMS settings and media setup. Keep shell commands and GDBus outside the pure core. |
+| `implementations/qcom/` | QMI card access, link defaults, media arguments and the standalone P-CSCF reader. |
+| `implementations/mm/subscriber.cpp` | Read the primary subscription with mmcli when the backend has no selected object. |
+| `tests/Backend/` | The QMI backend compiled with the daemon sources. A private PATH provides synthetic modem and routing commands. |
 | `implementations/process.cpp` | Subprocess output capture and environment lookup for the daemon. |
 | `implementations/main.cpp` | The `imsd` daemon shell: GLib main loop, GDBus service, sockets, subprocesses, the registration sequence and the run loop that pumps the core. |
 | `implementations/media.cpp` | `imsd-media`, the per-call RTP leg, DTMF included (RFC 4733 events out, queued by `dtmf <tones>` lines on its stdin; the far end's events in, played as tones). Pure std + POSIX, dlopen's the AMR codecs. |
 | `implementations/qcom/pcscf.cpp` | `imsd-pcscf`, the P-CSCF reader: the AF_QIPCRTR socket, the WDS service lookup and the Bind Mux Data Port / Set IP Family / Get Current Settings sequence around `Imsd:Qmi` (plus Get Profile Settings with `--profile`, Get Packet Service Status with `-v`). std + POSIX + the Linux QRTR UAPI (`<linux/qrtr.h>`), no GLib; never Start/Stop Network. |
 | `implementations/dialerd.cpp` | `imsd-dialerd`, the Plasma Mobile session-bus backend (`org.kde.telephony.*`). |
 | `implementations/ofonod.cpp` | `imsd-ofonod`, the GNOME Calls system-bus backend (`org.ofono`). |
-| `tests/<Suite>/main.cpp` | The nine unit-test suites: `Util`, `Aka`, `Ipsec`, `Qmi`, `Messages`, `Engine`, `Sip`, `Sdp`, `Sms`. |
+| `tests/<Suite>/main.cpp` | The nine core suites: `Util`, `Aka`, `Ipsec`, `Qmi`, `Messages`, `Engine`, `Sip`, `Sdp`, `Sms`. |
 | `packaging/` | systemd units, the bring-up and upgrade scripts, D-Bus and polkit policies, presets, the gschema override, `APKBUILD.binary` and the CI helpers (§9). |
 | `.forgejo/workflows/package.yml` | CI: builds the aarch64 apks on every push to `main` and publishes them to the Forgejo Alpine registry (§9.4). |
 | `bin/`, `build/` | crafter-build's outputs and intermediates. Ignored. |
@@ -251,7 +255,7 @@ crafter-build -- --product=media    # bin/imsd-media-…/imsd-media
 crafter-build -- --product=dialerd  # bin/imsd-dialerd-…/imsd-dialerd
 crafter-build -- --product=ofonod   # bin/imsd-ofonod-…/imsd-ofonod
 crafter-build -- --product=pcscf    # bin/imsd-pcscf-…/imsd-pcscf
-crafter-build test                  # the nine unit-test suites
+crafter-build test                  # the nine core suites and the backend suite
 ```
 
 Output directories under `bin/` are named `<product>-<target>-<march>-<mtune>-<id>`;
@@ -295,10 +299,15 @@ releases. This is the flow CI runs (§9.4).
 
 ## 5. Tests
 
-`crafter-build test` runs the nine suites. Each suite
+The `Backend` suite runs the QMI backend against private command stubs.
+It checks application selection, channel cleanup, invalid replies, the
+SMS service centre and media arguments. Run it with `crafter-build test Backend`.
+The stubs use the test working directory and require no modem or system bus.
+
+`crafter-build test` runs the backend suite and nine core suites. Each core suite
 is a plain `main()` with a `Check(bool, message)` counter: failures print
 `FAIL: …`, success prints `<Suite>: all tests passed`, and the exit status is
-1 after any failure. `crafter-build test` ending in `9 passed`, on every
+1 after any failure. `crafter-build test` ending in `10 passed`, on every
 commit of a range (§11), is the project's definition of green.
 
 What the suites pin:
@@ -3404,7 +3413,7 @@ only the imsd side of its bus choice.
   not override the identity from the environment.
 - **One change, one commit; a fix goes into the commit that introduced the
   problem** while a range is unpublished (rebase), never as a follow-up on
-  top. Every commit of a range builds and passes the nine suites on its own.
+  top. Every commit of a range builds and passes every suite on its own.
 - **Keep `make-bin-tarball.sh`'s file list and `APKBUILD.binary`'s
   `package()` in sync** when a packaged file is added.
 - **The README and this file follow the code in the same commit.** A new

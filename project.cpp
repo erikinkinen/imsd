@@ -205,9 +205,12 @@ extern "C" Configuration CrafterBuildProject(std::span<const std::string_view> a
     cfg.dependencies = { Core.get(), Bus.get() };
     {
         std::array<fs::path, 0> ifaces = {};
-        std::array<fs::path, 2> impls = {
+        std::array<fs::path, 5> impls = {
             "implementations/main",
+            "implementations/mm/subscriber",
             "implementations/process",
+            "implementations/qcom/backend",
+            "implementations/qcom/card",
         };
         cfg.GetInterfacesAndImplementations(ifaces, impls);
     }
@@ -217,6 +220,20 @@ extern "C" Configuration CrafterBuildProject(std::span<const std::string_view> a
     cfg.linkFlags.push_back("-lpthread");  // std::thread engine loop
 
     cfg.AddTest("Util").Dependencies({ Core.get() });
+    // Build the QMI fixtures from the daemon sources. Command stubs are
+    // private to the test process and require neither a modem nor a bus.
+    {
+        auto test = cfg.AddTest("Backend");
+        test.Dependencies({ Core.get() }).CompileFlag("-Iimplementations");
+        std::array<fs::path, 0> ifaces = {};
+        std::array<fs::path, 4> impls = {
+            "implementations/process",
+            "implementations/mm/subscriber",
+            "implementations/qcom/backend",
+            "implementations/qcom/card",
+        };
+        test.Ref().config.GetInterfacesAndImplementations(ifaces, impls);
+    }
     cfg.AddTest("Aka").Dependencies({ Core.get() });
     cfg.AddTest("Ipsec").Dependencies({ Core.get() });
     cfg.AddTest("Qmi").Dependencies({ Core.get() });

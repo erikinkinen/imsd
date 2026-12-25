@@ -419,6 +419,18 @@ int main() {
         // dialog route = reversed record-route
         Check(DialogRoute(c, d) == "<sip:rr2;lr>, <sip:rr1;lr>", "dialog route reversed");
 
+        const auto hold = BuildReinvite(c, d, 4, "holdbranch", "v=0\r\n");
+        Check(hold.starts_with("INVITE sip:termgw@2001:db8::9 SIP/2.0\r\n") &&
+              hold.contains("Route: <sip:rr2;lr>, <sip:rr1;lr>\r\n") &&
+              hold.contains("To: <sip:1233@x>;tag=remote99\r\n"), "re-INVITE dialog target, tags and route");
+        Check(hold.contains("CSeq: 4 INVITE\r\n") && hold.contains("branch=z9hG4bKholdbranch;rport\r\n") &&
+              hold.contains("Contact: <sip:") && hold.contains("Security-Verify: ") &&
+              hold.ends_with("Content-Type: application/sdp\r\nContent-Length: 5\r\n\r\nv=0\r\n"),
+              "re-INVITE branch, CSeq, Contact, security and SDP framing");
+        const auto refused = BuildAckNon2xx(c, d, *d.dialogTo, true);
+        Check(refused.starts_with("ACK sip:termgw@2001:db8::9 SIP/2.0\r\n") &&
+              refused.contains("Route: <sip:rr2;lr>, <sip:rr1;lr>\r\n"), "refused re-INVITE ACK follows dialog route");
+
         std::array<std::string, 1> rack = {"RAck: 42 1 INVITE"};
         std::string prack = BuildInDialog(c, d, "PRACK", 2, "prbranch", rack);
         Check(prack.starts_with("PRACK sip:termgw@2001:db8::9 SIP/2.0\r\n"), "PRACK request-URI = remote target");

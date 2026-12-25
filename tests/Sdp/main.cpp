@@ -22,6 +22,21 @@ namespace {
 }
 
 int main() {
+    {
+        const std::string audio = "m=audio 4000 RTP/AVP 97\r\n";
+        Check(AudioDirection(audio) == Direction::SendRecv, "the SDP default is sendrecv");
+        Check(AudioDirection("a=inactive\r\n" + audio) == Direction::Inactive, "audio inherits the session direction");
+        Check(AudioDirection("a=inactive\r\n" + audio + "a=recvonly\r\n") == Direction::RecvOnly, "audio overrides the session");
+        Check(AudioDirection(audio + "a=sendonly\nm=video 0 RTP/AVP 98\na=inactive\n") == Direction::SendOnly,
+              "the next stream has a separate direction");
+        Check(AudioDirection("m=video 0 RTP/AVP 98\na=inactive\n" + audio) == Direction::SendRecv, "skip the preceding stream");
+        Check(!AudioDirection(audio + "a=recvonly\na=sendrecv\n"), "conflicting audio attributes");
+        Check(!AudioDirection("a=sendrecv\r\n"), "no audio stream");
+        AnswerSpec spec{.local = "192.0.2.1", .rtpPort = 4000, .sessionId = 42, .version = 43, .direction = Direction::SendOnly};
+        const auto hold = BuildAnswer(spec);
+        Check(hold.contains("o=- 42 43 IN IP4 192.0.2.1\r\n") && AudioDirection(hold) == Direction::SendOnly, "versioned re-offer");
+    }
+
     // ---- BuildOffer, IPv6 + preconditions (the shape a VoLTE UE sends)
     {
         std::string sdp = BuildOffer({

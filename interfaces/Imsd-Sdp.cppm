@@ -150,6 +150,38 @@ export namespace imsd::sdp {
         return s;
     }
 
+    enum class Direction { SendRecv, SendOnly, RecvOnly, Inactive };
+
+    // The first audio description inherits the session direction unless
+    // it supplies its own (RFC 4566 §6). Conflicting directions at one
+    // level cannot authorize reopening a microphone.
+    std::optional<Direction> AudioDirection(std::string_view body) {
+        std::optional<Direction> session, audio;
+        bool media = false, inAudio = false;
+        for (auto part : std::views::split(body, '\n')) {
+            std::string_view line(part);
+            while (line.ends_with('\r') || line.ends_with(' ') || line.ends_with('\t')) line.remove_suffix(1);
+            if (line.starts_with("m=")) {
+                if (inAudio) break;
+                media = true;
+                inAudio = line.starts_with("m=audio ");
+                continue;
+            }
+            if (media && !inAudio) continue;
+            Direction value;
+            if (line == "a=sendrecv") value = Direction::SendRecv;
+            else if (line == "a=sendonly") value = Direction::SendOnly;
+            else if (line == "a=recvonly") value = Direction::RecvOnly;
+            else if (line == "a=inactive") value = Direction::Inactive;
+            else continue;
+            auto& at = media ? audio : session;
+            if (at && *at != value) return std::nullopt;
+            at = value;
+        }
+        if (!inAudio) return std::nullopt;
+        return audio.value_or(session.value_or(Direction::SendRecv));
+    }
+
     struct Answer {
         std::string ip;                 // empty = no c= line found
         int port = -1;                  // -1 = no m=audio line found
@@ -321,6 +353,8 @@ export namespace imsd::sdp {
         bool octetAlign = true;         // mirror of the offer's mode (AMR codecs only)
         std::string codec = "AMR-WB";   // "AMR-WB" | "AMR" | "PCMA" | "PCMU"
         std::optional<int> dtmfPt;      // the offer's telephone-event pt, if any
+        std::optional<std::uint64_t> version;  // re-offers keep the session id but advance the version
+        Direction direction = Direction::SendRecv;
     };
 
     // SDP answer to an inbound audio offer: single codec at the offer's own
@@ -335,7 +369,7 @@ export namespace imsd::sdp {
         int as = s.codec == "AMR-WB" ? 41 : (s.codec == "AMR" ? 30 : 80);
         std::string out;
         out += "v=0\r\n";
-        out += std::format("o=- {} {} IN {} {}\r\n", s.sessionId, s.sessionId, ipver, s.local);
+        out += std::format("o=- {} {} IN {} {}\r\n", s.sessionId, s.version.value_or(s.sessionId), ipver, s.local);
         out += "s=-\r\n";
         out += std::format("c=IN {} {}\r\n", ipver, s.local);
         out += "t=0 0\r\n";
@@ -353,7 +387,12 @@ export namespace imsd::sdp {
         }
         out += "a=ptime:20\r\n";
         out += "a=maxptime:240\r\n";
-        out += "a=sendrecv\r\n";
+        switch (s.direction) {
+            case Direction::SendRecv: out += "a=sendrecv\r\n"; break;
+            case Direction::SendOnly: out += "a=sendonly\r\n"; break;
+            case Direction::RecvOnly: out += "a=recvonly\r\n"; break;
+            case Direction::Inactive: out += "a=inactive\r\n"; break;
+        }
         return out;
     }
 }

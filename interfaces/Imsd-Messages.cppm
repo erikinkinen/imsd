@@ -473,6 +473,21 @@ export namespace imsd::msg {
         return std::format("{}\r\n", detail::Join(l));
     }
 
+    // A re-INVITE refreshes the Contact but keeps both dialog tags and
+    // the established route set (RFC 3261 §14.1). An initial INVITE's
+    // Request-URI may name a telephone number rather than the peer's UA.
+    std::string BuildReinvite(const Context& c, const Dialog& d, int cseq, std::string_view branch, std::string_view sdp) {
+        std::array<std::string, 6> extra = {
+            std::format("Contact: <sip:{}@{}>;+g.3gpp.icsi-ref=\"urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel\"", ContactUser(c), imsd::util::HostPort(c.local, c.portUs)),
+            "Allow: INVITE, ACK, BYE, CANCEL, OPTIONS, PRACK, UPDATE, MESSAGE, REFER",
+            "Supported: 100rel, timer",
+            std::format("Security-Verify: {}", c.securityServer),
+            "Proxy-Require: sec-agree",
+            "Require: sec-agree",
+        };
+        return BuildInDialog(c, d, "INVITE", cseq, branch, extra, sdp, "application/sdp");
+    }
+
     // ACK for a 2xx final: a new transaction over the dialog route to the
     // remote target, echoing the dialog To (with the remote tag).
     std::string BuildAck2xx(const Context& c, const Dialog& d, std::string_view viaBranch, std::string_view toHeader) {
@@ -492,14 +507,14 @@ export namespace imsd::msg {
         return std::format("{}\r\n", detail::Join(l));
     }
 
-    // ACK for a non-2xx final: hop-by-hop over the INVITE's own branch and the
-    // registration Route, echoing the response's To.
-    std::string BuildAckNon2xx(const Context& c, const Dialog& d, std::string_view toHeader) {
+    // ACK for a non-2xx final: hop-by-hop over the INVITE's own branch,
+    // Request-URI and Route, echoing the response's To.
+    std::string BuildAckNon2xx(const Context& c, const Dialog& d, std::string_view toHeader, bool inDialog = false) {
         std::vector<std::string> l = {
-            std::format("ACK {} SIP/2.0", d.ruri),
+            std::format("ACK {} SIP/2.0", inDialog ? d.remoteTarget.value_or(d.ruri) : d.ruri),
             ViaLine(c, c.transport, c.portUs, d.invBranch),
             "Max-Forwards: 70",
-            std::format("Route: {}", c.route),
+            std::format("Route: {}", inDialog ? DialogRoute(c, d) : c.route),
             std::format("From: <{}>;tag={}", FromUri(c, d), d.itag),
             std::format("To: {}", toHeader),
             std::format("Call-ID: {}", d.callid),

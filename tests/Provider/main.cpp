@@ -23,6 +23,7 @@ struct FakeEngine : VoiceControl {
     std::string DialRegistered(const std::string& number) override { log.push_back("Dial " + number); return "call-1"; }
     void Accept(const std::string& uni) override { log.push_back("Accept " + uni); }
     void HangUp(const std::string& uni) override { log.push_back("HangUp " + uni); }
+    void SetHeld(const std::string& uni, bool held) override { log.push_back((held ? "Hold " : "Resume ") + uni); }
     void SendDtmf(const std::string& uni, const std::string& tones) override { log.push_back("SendDtmf " + uni + " " + tones); }
 };
 
@@ -139,6 +140,8 @@ int main() {
     Invoke(other, "GetCalls", nullptr, denied, g_dbus_connection_get_unique_name(server.get()));
     Invoke(other, "Accept", one("call-1"), denied);
     Invoke(other, "HangUp", one("call-1"), denied);
+    auto hold = [](bool held) { return g_variant_new("(sb)", "call-2", held); };
+    Invoke(other, "SetHeld", hold(true), denied);
     Invoke(other, "SendDtmf", tones("2"), denied);
     Status(manager, false);
     Snapshot(manager, nullptr);
@@ -174,6 +177,7 @@ int main() {
     provider->Changed();
     Snapshot(manager, &incoming);
     Invoke(manager, "SendDtmf", tones("1"), failed);
+    Invoke(manager, "SetHeld", hold(true), failed);
     Invoke(manager, "Accept", one("call-2"));
     incoming.state = "active";
     incoming.reason = "accepted";
@@ -185,6 +189,32 @@ int main() {
     Invoke(manager, "SendDtmf", tones("19X"), invalid);
     Invoke(manager, "SendDtmf", tones(std::string(129, '1').c_str()), invalid);
     Invoke(manager, "SendDtmf", tones("1a*#"));
+    Invoke(manager, "SetHeld", hold(false), failed);
+    Invoke(manager, "SetHeld", hold(true));
+    Invoke(manager, "SetHeld", hold(true), failed);
+    Invoke(manager, "SendDtmf", tones("2"), failed);
+    Snapshot(manager, &incoming);
+    auto view = incoming;
+    auto result = [&](const char* state, const char* reason) {
+        Check(provider->HoldResult(incoming.uni, state, reason), "provider hold event");
+        view.state = state;
+        view.reason = reason;
+        Snapshot(manager, &view);
+        Check(incoming.state == "active" && incoming.reason == "accepted", "IMS1 vocabulary unchanged");
+    };
+    result("active", "hold-failed");
+    Invoke(manager, "SetHeld", hold(true));
+    Snapshot(manager, &incoming);
+    result("held", "held");
+    Invoke(manager, "SetHeld", hold(true), failed);
+    Invoke(manager, "SendDtmf", tones("2"), failed);
+    Invoke(manager, "SetHeld", hold(false));
+    result("held", "resume-failed");
+    Invoke(manager, "SetHeld", hold(false));
+    view.reason = "held";
+    Snapshot(manager, &view);
+    result("active", "resumed");
+    Invoke(manager, "SendDtmf", tones("2"));
     Invoke(manager, "HangUp", one("call-2"));
     incoming.state = "terminated";
     incoming.reason = "local-hangup";
@@ -192,8 +222,9 @@ int main() {
     Snapshot(manager, &incoming);
     Invoke(manager, "HangUp", one("call-2"), failed);
     Check(engine.log == std::vector<std::string>{"Dial +123456789", "HangUp call-1", "Accept call-2",
-          "SendDtmf call-2 1a*#", "HangUp call-2"}, "only valid commands reach the engine");
-    Check(changes == 7, "invalidation on each change");
+          "SendDtmf call-2 1a*#", "Hold call-2", "Hold call-2", "Resume call-2", "Resume call-2",
+          "SendDtmf call-2 2", "HangUp call-2"}, "only valid commands reach the engine");
+    Check(changes == 11, "invalidation on each change");
 
     Check(NameRequest(manager, "ReleaseName", one(Manager)), "release ModemManager");
     Check(NameRequest(other, "RequestName", claim()), "replace ModemManager");

@@ -34,6 +34,7 @@ public:
     virtual std::string DialRegistered(const std::string& number) = 0;
     virtual void Accept(const std::string& uni) = 0;
     virtual void HangUp(const std::string& uni) = 0;
+    virtual void SetHeld(const std::string& uni, bool held) = 0;
     virtual void SendDtmf(const std::string& uni, const std::string& tones) = 0;
 };
 
@@ -50,6 +51,14 @@ class Provider : public std::enable_shared_from_this<Provider> {
     // Dial returns before the engine posts CallAdded. A GetCalls between
     // them must already contain the new token, and HangUp must reach it.
     std::optional<CallInfo> pending_;
+    // IMS1 keeps the established dialog active throughout hold. Only
+    // the provider sees the re-INVITE result and the held state.
+    struct Hold {
+        std::string uni;
+        bool held, pending;
+        std::string reason;
+    };
+    std::optional<Hold> hold_;
 
     void Stop();
 
@@ -75,6 +84,8 @@ public:
     ~Provider() { Stop(); }
 
     void Start(GDBusConnection* bus);
+
+    bool HoldResult(const std::string& uni, const std::string& state, const std::string& reason);
 
     void Changed();
 };

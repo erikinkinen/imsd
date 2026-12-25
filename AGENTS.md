@@ -1482,7 +1482,8 @@ Build `tests/Provider/main.cpp` with `implementations/mm/ims-provider.cpp`, `-Ii
 `dbus-run-session -- sh -c 'IMSD_TEST_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" G_DEBUG=fatal-warnings ./test-provider'`.
 It claims ModemManager's name on the private bus and tests the actual
 provider with a fake engine, including a second caller, a queued dial,
-incoming calls, commands after registration loss and owner replacement.
+incoming calls, held snapshots, retries after failed hold and resume,
+commands after registration loss and owner replacement.
 The Engine suite covers national numbers and the handling of a 380 that
 would otherwise retry the call as an emergency.
 
@@ -2197,6 +2198,15 @@ sent, emit this D-Bus state change, arm this deadline). States and reasons are t
 `outgoing` / `incoming` / `accepted` / `local-hangup` / `remote-hangup` /
 `refused-or-busy` / `error`.
 
+The experimental provider also tracks local hold (§8.1). On an established
+ordinary call, a re-INVITE offers the negotiated codec and local port with
+`sendonly` for hold or `sendrecv` for resume (RFC 3264 §8.4). Only one offer
+may be outstanding. A compatible hold answer stops the media process and
+closes its route before publishing `held`. Resume starts a new media leg
+from the negotiated answer. A rejected request or a 32-second deadline
+leaves the previous state in place. Retransmitted finals get another ACK
+without another media transition. Hang-up remains available throughout.
+
 For reliable provisional responses, `sip::RequiresOption` checks each
 comma-separated option in every Require row (RFC 3261 §7.3.1 and §20.32).
 A second row containing `100rel` triggers PRACK on an outgoing dialog
@@ -2305,8 +2315,8 @@ containing that string has no effect.
   What answers an INVITE the call has replaced is dropped with the
   others: its 422 coming a second time is not acknowledged again. In a
   call it places imsd asks to be the refresher and sends no session
-  refresh of its own (the call machine sends no UPDATE and no re-INVITE;
-  one from the far side is answered).
+  refresh of its own. Local hold and resume can send a re-INVITE.
+  The call machine also answers refreshes from the far side.
 - Access information: `P-Access-Network-Info` names the serving cell
   (`ParsePani` of `mmcli --location-get`: no header before a read has
   named a cell, and a read that names none leaves the last one). TS 24.229
@@ -2583,6 +2593,9 @@ With `MM_IMS_PROVIDER=1`, `ModemManager IMS provider ready` confirms
 the provider owns its name. `ModemManager IMS provider unavailable`
 ends the session if export failed or either owner disappeared.
 `invalid MM_IMS_PROVIDER` means the setting was neither 0 nor 1.
+On the MT6293 backend, `IMS call held` and `IMS call resumed` identify
+completed negotiations. `IMS call hold-failed` and `IMS call resume-failed`
+report unsuccessful ones without printing subscriber or dialog details.
 
 `invalid PipeWire node or remote name` indicates a configuration error
 in the optional audio targets or remote server name.
@@ -3415,6 +3428,12 @@ either name ends the session before a replacement can reuse the path.
   legacy Dutch prefix conversion and emergency fallback stay on IMS1.
   `Accept`, `HangUp` and `SendDtmf` queue commands by token. Existing
   calls remain controllable if the registration lapses.
+- `SetHeld(uni, held)` acknowledges queuing. ModemManager waits for
+  `Changed` and reads the confirmed state from `GetCalls`. A failure
+  preserves the previous state with reason `hold-failed` or
+  `resume-failed`. New requests clear the previous failure before
+  acknowledging. The IMS1 table and signals keep their original
+  vocabulary and show the established call as active throughout.
 
 ### 8.2 Plasma Mobile (`imsd-dialerd`)
 

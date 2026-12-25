@@ -489,6 +489,147 @@ int main() {
         }
     }
 
+    // Hold on an originating or terminating dialog. Reliable provisional
+    // responses have a separate RSeq space for each re-INVITE.
+    for (bool incoming : {false, true}) {
+        imsd::util::Rng rng(205);
+        auto m = incoming ? CallMachine(c, rng, "hold", IncomingInvite{MtInvite()}, 50004)
+                          : CallMachine(c, rng, "hold", "lab", 50004, false);
+        Check(m.OnHold(true).empty(), "no hold before establishment");
+        const auto start = incoming ? m.OnInvite() : m.Start();
+        if (!incoming) m.OnInviteResponse(R183(m.CallId()));
+        auto accept = incoming ? m.OnAccept() : m.OnInviteResponse(R200(m.CallId()));
+        const auto* local = incoming ? Responded(accept, "SIP/2.0 200") : Sent(start, "INVITE ");
+        const auto origin = local->text.find("o=- ") + 4;
+        const auto id = std::stoul(local->text.substr(origin));
+        const int seq = incoming ? 1 : 3;
+        const auto formats = incoming ? "104 105" : "97";
+        const auto media = std::string(SdpHead) + (incoming ?
+            "m=audio 6120 RTP/AVP 104 105\r\na=rtpmap:104 AMR-WB/16000/1\r\na=fmtp:104 octet-align=1\r\na=rtpmap:105 telephone-event/16000\r\n" :
+            "m=audio 6120 RTP/AVP 97\r\na=rtpmap:97 AMR-WB/16000/1\r\n");
+        const auto held = Cseq(R200Sdp(m.CallId(), media + (incoming ? "a=inactive\r\n" : "a=recvonly\r\n")), seq);
+        Check(m.OnHold(false).empty(), "cannot resume an active call");
+        auto h = m.OnHold(true);
+        const auto* request = Sent(h, "INVITE ");
+        Check(request && request->text.contains(std::format("CSeq: {} INVITE\r\n", seq)) &&
+              request->text.contains(incoming ? ";tag=caller1\r\n" : ";tag=remote7\r\n") &&
+              request->text.contains(std::format("o=- {} {} IN IP6 ", id, id + 1)) &&
+              request->text.contains(std::format("m=audio 50004 RTP/AVP {}\r\n", formats)) &&
+              request->text.ends_with("a=sendonly\r\n"), "hold re-offers the established audio stream on the same dialog");
+        const auto* deadline = Find(h, Action::Type::SetDeadline);
+        Check(deadline && deadline->seconds == ReinviteTimeout && !Has(h, Action::Type::StopMedia) && !Has(h, Action::Type::State) &&
+              m.HoldPending() && m.State() == CallState::Active, "hold waits for the final");
+        Check(m.OnHold(true).empty() && m.OnHold(false).empty() && !Has(m.OnDtmf("1"), Action::Type::SendDtmf),
+              "only one hold request can be pending");
+        Check(m.MatchesInviteResponse(held) && !m.MatchesInviteResponse(Cseq(R200("another-call"), seq)) &&
+              m.OnInviteResponse(Cseq(R200(m.CallId()), seq + 10)).empty(), "re-INVITE transaction matching");
+        auto simultaneous = m.OnRequest(MtInvite());
+        Check(Responded(simultaneous, "SIP/2.0 491 ") && m.HoldPending(), "reject a competing offer without replacing our own");
+        const auto early = Cseq(R183(m.CallId()), seq);
+        const auto provisional = m.OnInviteResponse(early);
+        const auto* prack = Sent(provisional, "PRACK ");
+        Check(prack && prack->text.contains(std::format("RAck: 1 {} INVITE\r\n", seq)) &&
+              !Has(provisional, Action::Type::State) && m.OnInviteResponse(early).empty(), "one PRACK on the second INVITE");
+        const auto result = m.OnInviteResponse(held);
+        const auto* ack = Sent(result, "ACK ");
+        Check(ack && ack->text.contains(std::format("CSeq: {} ACK\r\n", seq)) &&
+              Has(result, Action::Type::StopMedia) && !Has(result, Action::Type::StartMedia) &&
+              m.StateStr() == "held" && m.Reason() == "held" && !m.HoldPending(), "confirmed hold closes both audio directions");
+        Check(m.OnMediaExit(3).empty() && m.OnDeadline().empty() && m.OnHold(true).empty() &&
+              !Has(m.OnDtmf("1"), Action::Type::SendDtmf), "held call has no media, DTMF or setup timeout");
+        const auto refresh = m.OnRequest(MtInvite());
+        const auto* response = Responded(refresh, "SIP/2.0 200 ");
+        Check(response && response->text.ends_with("a=sendonly\r\n") && m.State() == CallState::Held, "session refresh preserves local hold");
+        const auto resume = m.OnHold(false);
+        const auto* unhold = Sent(resume, "INVITE ");
+        Check(unhold && unhold->text.contains(std::format("CSeq: {} INVITE\r\n", seq + 2)) &&
+              unhold->text.contains(std::format("o=- {} {} IN IP6 ", id, id + 2)) &&
+              unhold->text.ends_with("a=sendrecv\r\n") && !Has(resume, Action::Type::StartMedia), "resume re-offers both directions");
+        const auto again = m.OnInviteResponse(held);
+        Check(again.size() == 1 && ack && again.front().text == ack->text && m.HoldPending(), "repeat hold ACK while resume is pending");
+        const auto answer = Cseq(R200Sdp(m.CallId(), media + (incoming ? "a=sendrecv\r\n" : "")), seq + 2);
+        const auto resumed = m.OnInviteResponse(answer);
+        const auto* restarted = Find(resumed, Action::Type::StartMedia);
+        Check(Sent(resumed, "ACK ") && restarted && restarted->media.remotePort == 6120 && m.State() == CallState::Active &&
+              !m.HoldPending() && m.Reason() == "resumed", "resume reopens the negotiated endpoint");
+        Check(Has(m.OnDtmf("1"), Action::Type::SendDtmf) == incoming, "DTMF follows the resumed leg");
+        const auto replay = m.OnInviteResponse(answer);
+        Check(replay.size() == 1 && Sent(replay, "ACK "), "a retransmitted resume cannot open another media leg");
+        const auto end = m.OnHangup();
+        const auto* bye = Sent(end, "BYE ");
+        Check(bye && bye->text.contains(std::format("CSeq: {} BYE\r\n", seq + 3)), "BYE follows the resume CSeq");
+    }
+
+    {
+        imsd::util::Rng rng(206);
+        CallMachine m(c, rng, "rejected", "lab", 50004, false);
+        m.Start();
+        m.OnInviteResponse(R200(m.CallId()));
+        const auto hold = m.OnHold(true);
+        const auto refused = m.OnInviteResponse(Cseq(Final(m.CallId(), 488, "Not Acceptable Here"), 2));
+        const auto* ack = Sent(refused, "ACK ");
+        Check(ack && imsd::sip::Header(ack->text, "Via") == imsd::sip::Header(Sent(hold, "INVITE ")->text, "Via") &&
+              !m.HoldPending() && m.State() == CallState::Active && m.Reason() == "hold-failed" &&
+              !Has(refused, Action::Type::StopMedia), "refusal uses the original branch and leaves speech active");
+        m.OnHold(true);
+        Check(Has(m.OnHoldSendFailed(), Action::Type::State) && !m.HoldPending() && !m.Terminated(), "send failure clears the request");
+        m.OnHold(true);
+        const auto deadline = m.OnDeadline();
+        Check(Has(deadline, Action::Type::State) && !m.HoldPending() && !m.Terminated(), "hold deadline keeps the dialog");
+        const auto media = std::string(SdpHead) + "m=audio 6120 RTP/AVP 97\r\na=rtpmap:97 AMR-WB/16000/1\r\n";
+        const auto late = m.OnInviteResponse(Cseq(R200Sdp(m.CallId(), media + "a=recvonly\r\n"), 4));
+        Check(late.size() == 1 && Sent(late, "ACK ") && m.State() == CallState::Active, "late 2xx is only ACKed");
+        m.OnHold(true);
+        const auto bad = m.OnInviteResponse(Cseq(R200(m.CallId()), 5));
+        Check(Sent(bad, "ACK ") && m.State() == CallState::Active && !m.HoldPending(), "sendrecv cannot answer a sendonly offer");
+        m.OnHold(true);
+        m.OnInviteResponse(Cseq(R200Sdp(m.CallId(), media + "a=recvonly\r\n"), 6));
+        m.OnHold(false);
+        const auto wrong = m.OnInviteResponse(Cseq(R200Sdp(m.CallId(), media + "a=inactive\r\n"), 7));
+        Check(Sent(wrong, "ACK ") && !Has(wrong, Action::Type::StartMedia) && m.State() == CallState::Held &&
+              m.Reason() == "resume-failed", "inactive answer cannot restart speech");
+        m.OnHold(false);
+        const auto missing = m.OnInviteResponse(Cseq(Final(m.CallId(), 200, "OK"), 8));
+        Check(!Has(missing, Action::Type::StartMedia) && !m.HoldPending() && m.State() == CallState::Held, "missing resume answer keeps the mic closed");
+        m.OnHold(false);
+        auto wrongType = Cseq(R200(m.CallId()), 9);
+        wrongType.replace(wrongType.find("application/sdp"), 15, "text/plain");
+        Check(!Has(m.OnInviteResponse(wrongType), Action::Type::StartMedia) && m.State() == CallState::Held, "resume requires SDP");
+        m.OnHold(false);
+        const auto altered = Cseq(R200Sdp(m.CallId(), std::string(SdpHead) + "m=audio 6120 RTP/AVP 8\r\n"), 10);
+        Check(!Has(m.OnInviteResponse(altered), Action::Type::StartMedia) && m.State() == CallState::Held, "no unoffered codec on resume");
+        m.OnHold(false);
+        Check(Has(m.OnDeadline(), Action::Type::State) && m.Reason() == "resume-failed", "resume timeout");
+        const auto lateResume = m.OnInviteResponse(Cseq(R200(m.CallId()), 11));
+        Check(lateResume.size() == 1 && Sent(lateResume, "ACK ") && m.State() == CallState::Held, "late resume never reopens the mic");
+        const auto hangup = m.OnHangup();
+        Check(Sent(hangup, "BYE ") && Has(hangup, Action::Type::Deleted), "held call can hang up locally");
+    }
+    {
+        imsd::util::Rng rng(207);
+        CallMachine m(c, rng, "ended", "lab", 50004, false);
+        m.Start();
+        m.OnInviteResponse(R200(m.CallId()));
+        m.OnHold(true);
+        const auto ended = m.OnRequest(std::format("BYE sip:me SIP/2.0\r\nCall-ID: {}\r\nCSeq: 13 BYE\r\n\r\n", m.CallId()));
+        Check(Responded(ended, "SIP/2.0 200 ") && m.Terminated() && !m.HoldPending() &&
+              Has(ended, Action::Type::Deleted) && m.OnDeadline().empty(), "remote BYE ends a call during hold negotiation");
+    }
+    {
+        imsd::util::Rng rng(208);
+        CallMachine m(c, rng, "early", "lab", 50004, false);
+        m.Start();
+        m.OnInviteResponse(R200(m.CallId()));
+        m.OnHold(true);
+        auto early = Cseq(R183(m.CallId()), 2) + "a=recvonly\r\n";
+        Check(Sent(m.OnInviteResponse(early), "PRACK ") && m.State() == CallState::Active, "early answer waits for the final");
+        const auto confirmed = m.OnInviteResponse(Cseq(Final(m.CallId(), 200, "OK"), 2));
+        Check(Has(confirmed, Action::Type::StopMedia) && m.State() == CallState::Held, "final confirms PRACKed SDP");
+        m.OnHold(false);
+        const auto gone = m.OnInviteResponse(Cseq(Final(m.CallId(), 481, "Call Does Not Exist"), 4));
+        Check(Sent(gone, "ACK ") && Has(gone, Action::Type::Deleted) && m.Terminated(), "lost dialog ends the held call");
+    }
+
     // ---- BYE after answer (local hangup during active call)
     {
         imsd::util::Rng rng(13);

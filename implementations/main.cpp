@@ -1495,6 +1495,10 @@ gboolean OnIdleEvent(gpointer data) {
             break;
         }
         case Event::Type::State: {
+            if (ModemProvider && ModemProvider->HoldResult(ev->uni, ev->state, ev->reason)) {
+                if (NativePdn) std::println(std::cerr, "imsd: IMS call {}", ev->reason);
+                break;
+            }
             auto it = Calls.find(ev->uni);
             if (it != Calls.end()) {
                 it->second.state = ev->state;
@@ -1701,6 +1705,10 @@ public:
         std::scoped_lock g(cmdLock_);
         cmds_.push_back({Cmd::Kind::Accept, uni, {}});
     }
+    void SetHeld(const std::string& uni, bool held) override {
+        std::scoped_lock g(cmdLock_);
+        cmds_.push_back({held ? Cmd::Kind::Hold : Cmd::Kind::Resume, uni, {}});
+    }
     void SendDtmf(const std::string& uni, const std::string& tones) override {
         std::scoped_lock g(cmdLock_);
         cmds_.push_back({Cmd::Kind::Dtmf, uni, tones});
@@ -1814,7 +1822,8 @@ public:
             MaybeResendInvite();
             if (crlfKeepalive_ > 0 && !call_ && sip_.Alive() && Mono() - lastKa_ > crlfKeepalive_) { sip_.SendKeepalive(); lastKa_ = Mono(); }
             ReapMedia();
-            if (call_ && call_->State() != imsd::engine::CallState::Active && Mono() > deadline_) {
+            if (call_ && Mono() > deadline_ && (call_->HoldPending() ||
+                (call_->State() != imsd::engine::CallState::Active && call_->State() != imsd::engine::CallState::Held))) {
                 Execute(call_->OnDeadline());
                 MaybeDropCall();
             }
@@ -1829,7 +1838,7 @@ public:
 
 private:
     struct Cmd {
-        enum class Kind { Dial, DialRegistered, HangUp, Accept, Dtmf, SendSms, Stop } kind;
+        enum class Kind { Dial, DialRegistered, HangUp, Accept, Hold, Resume, Dtmf, SendSms, Stop } kind;
         std::string uni, arg;        // arg: the number to dial, the tones, or a short message's destination
         std::string text;            // SendSms: the text
         bool statusReport = false;   // SendSms: ask the SC for a status report
@@ -3542,6 +3551,15 @@ private:
         } else if (c.kind == Cmd::Kind::Accept) {
             if (call_ && call_->Uni() == c.uni) { Execute(call_->OnAccept()); MaybeDropCall(); }
             else Log(std::format("Accept({}) ignored: no such ringing call", c.uni));
+        } else if (c.kind == Cmd::Kind::Hold || c.kind == Cmd::Kind::Resume) {
+            if (!call_ || call_->Uni() != c.uni || call_->Terminated()) return;
+            const bool hold = c.kind == Cmd::Kind::Hold;
+            auto actions = call_->OnHold(hold);
+            if (actions.empty()) {
+                PostState(c.uni, hold ? "active" : "held", hold ? "hold-failed" : "resume-failed");
+            } else if (!Execute(actions)) {
+                Execute(call_->OnHoldSendFailed());
+            }
         } else if (c.kind == Cmd::Kind::Dtmf) {
             if (call_ && call_->Uni() == c.uni) Execute(call_->OnDtmf(c.arg));
             else Log(std::format("SendDtmf({}, '{}') ignored: no such call", c.uni, c.arg));

@@ -181,6 +181,13 @@ calls stay with ModemManager. This path does not provide emergency
 service or SMS. A provider dial requires a live IMS registration. Losing
 the ModemManager owner ends the session.
 
+With one established IMS call, ModemManager's `Voice.HoldAndAccept`
+requests hold or resume. The provider reports a held call after the
+network accepts the change and the media process has stopped. Resume
+negotiates two-way audio again. DTMF is unavailable during negotiation
+and on hold. The separate IMS1 interface continues to show an established
+call as active.
+
 ## SMS over IMS
 
 Off unless `SMS_OVER_IMS=1` is set in `/etc/imsd.env`. On, imsd sends texts

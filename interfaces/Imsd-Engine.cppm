@@ -26,7 +26,8 @@ unit-testable against recorded network dialogs with no I/O (tests/Engine).
 
 State/reason strings are the frozen D-Bus vocabulary the dialer maps on
 (dialing/ringing/incoming/active/terminated; outgoing/incoming/accepted/
-local-hangup/remote-hangup/refused-or-busy/error).
+local-hangup/remote-hangup/refused-or-busy/error). The optional voice
+provider can additionally request hold and resume within the same dialog.
 
 SMS over IP (TS 24.341) has its own reducers at the end: SmsOutbound, one
 short message of ours on its way to the service centre segment by segment
@@ -56,7 +57,7 @@ import :Messages;
 
 export namespace imsd::engine {
 
-    enum class CallState { Dialing, Ringing, Incoming, Active, Terminated };
+    enum class CallState { Dialing, Ringing, Incoming, Active, Held, Terminated };
     enum class Direction { Outgoing, Incoming };
 
     inline std::string_view StateStr(CallState s) {
@@ -65,6 +66,7 @@ export namespace imsd::engine {
             case CallState::Ringing:    return "ringing";
             case CallState::Incoming:   return "incoming";
             case CallState::Active:     return "active";
+            case CallState::Held:       return "held";
             case CallState::Terminated: return "terminated";
         }
         return "terminated";
@@ -418,6 +420,7 @@ export namespace imsd::engine {
     // imsd.py INVITE_TIMEOUT / CANCEL_487_TIMEOUT constants.
     inline constexpr double InviteTimeout = 90.0;
     inline constexpr double Cancel487Timeout = 10.0;
+    inline constexpr double ReinviteTimeout = 32.0;
     // How often an INVITE goes out again for a 422 under one Call-ID
     // (CallMachine::OnInviteResponse). RFC 4028 sets no number: this is
     // imsd's bound for a path that names a larger minimum every time.
@@ -466,7 +469,7 @@ export namespace imsd::engine {
             for (std::size_t i = rr.size(); i-- > 0;)
                 d_.recordRoute.emplace_back(rr[i]);
             answerSdp_ = std::string(imsd::sip::Body(invite_));   // the caller's offer
-            nextCseq_ = 0;                   // our first in-dialog request gets CSeq 1
+            nextCseq_ = 1;                   // our first in-dialog request gets CSeq 1
         }
 
         const std::string& Uni() const { return uni_; }
@@ -478,6 +481,7 @@ export namespace imsd::engine {
         std::string_view DirectionStr() const { return engine::DirectionStr(direction_); }
         const std::string& Reason() const { return reason_; }
         bool Terminated() const { return state_ == CallState::Terminated; }
+        bool HoldPending() const { return holdPending_; }
 
         // Build + queue the INVITE for the current attempt and arm the ring
         // timeout.
@@ -488,7 +492,7 @@ export namespace imsd::engine {
             imsd::sdp::Offer offer;
             offer.local = ctx_.local;
             offer.rtpPort = rtpPort_;
-            offer.sessionId = rng_.UInt(1000000, 9999999);
+            offer.sessionId = sessionId_ = version_ = rng_.UInt(1000000, 9999999);
             offer.precond = precond_;
             offer.codecs = codecs_;
             std::string sdp = imsd::sdp::BuildOffer(offer);
@@ -575,16 +579,9 @@ export namespace imsd::engine {
         std::vector<Action> OnAccept() {
             std::vector<Action> a;
             if (direction_ != Direction::Incoming || state_ != CallState::Incoming) return a;
-            MediaLeg leg = ParseAnswer();
-            imsd::sdp::AnswerSpec spec;
-            spec.local = ctx_.local;
-            spec.rtpPort = rtpPort_;
-            spec.sessionId = rng_.UInt(1000000, 9999999);
-            spec.payloadType = leg.payloadType;
-            spec.octetAlign = leg.octetAlign;
-            spec.codec = leg.codec;
-            spec.dtmfPt = leg.dtmfPt;
-            localSdp_ = imsd::sdp::BuildAnswer(spec);
+            media_ = ParseAnswer();
+            sessionId_ = version_ = rng_.UInt(1000000, 9999999);
+            localSdp_ = MediaSdp(imsd::sdp::Direction::SendRecv);
             // session timers: echo the caller's Session-Expires; with no
             // refresher stated, make the caller (uac) the refresher — its
             // re-INVITE/UPDATE refreshes get 200d by OnRequest.
@@ -596,22 +593,54 @@ export namespace imsd::engine {
                 extra.push_back("Require: timer");
             }
             a.push_back(Respond(imsd::msg::BuildInviteResponse(ctx_, invite_, 200, "OK", d_.itag, localSdp_, extra)));
-            a.push_back(StartMediaAct(leg));
+            a.push_back(StartMediaAct());
             state_ = CallState::Active;
             a.push_back(StateAct("accepted"));
             return a;
         }
 
+        // A single offer can be outstanding (RFC 3264 §4). Keep the
+        // established media and public state until the answer arrives.
+        std::vector<Action> OnHold(bool hold) {
+            if (holdPending_ || state_ != (hold ? CallState::Active : CallState::Held) ||
+                !media_.Valid() || media_.codec.empty() || !d_.dialogTo || !d_.remoteTarget ||
+                attemptSos_ || sosTried_) return {};
+            holdPending_ = true;
+            pracked_.clear();
+            earlyAnswer_.clear();
+            // A late final, including the previous 2xx during a resume,
+            // still needs its own ACK. Bound the cache over a long call.
+            if (reinvites_.size() == 8) reinvites_.pop_front();
+            auto& tx = reinvites_.emplace_back(nextCseq_++, rng_.Token(20));
+            ++version_;
+            offered_ = MediaSdp(hold ? imsd::sdp::Direction::SendOnly : imsd::sdp::Direction::SendRecv);
+            return {LogAct(std::format("call {}: {} requested", uni_, hold ? "hold" : "resume")),
+                    Send(imsd::msg::BuildReinvite(ctx_, d_, tx.cseq, tx.branch, offered_)), Deadline(ReinviteTimeout)};
+        }
+
+        std::vector<Action> OnHoldSendFailed() { return HoldFailed("send failed"); }
+
         // A retry with a different Min-SE retains the Call-ID, but a
         // response to the replaced CSeq belongs to the old transaction.
         bool MatchesInviteResponse(std::string_view msg) const {
-            return direction_ == Direction::Outgoing &&
-                   imsd::sip::ResponseOf(msg, d_.callid, std::format("{} INVITE", d_.invCseq));
+            return (direction_ == Direction::Outgoing &&
+                    imsd::sip::ResponseOf(msg, d_.callid, std::format("{} INVITE", d_.invCseq))) ||
+                   std::ranges::any_of(reinvites_, [&](const auto& tx) { return tx.Matches(msg, d_.callid); });
         }
 
         std::vector<Action> OnInviteResponse(std::string_view msg) {
             std::vector<Action> a;
-            if (!MatchesInviteResponse(msg)) return a;
+            for (auto& tx : reinvites_)
+                if (tx.Matches(msg, d_.callid)) return OnReinviteResponse(tx, msg);
+            if (direction_ != Direction::Outgoing ||
+                !imsd::sip::ResponseOf(msg, d_.callid, std::format("{} INVITE", d_.invCseq))) return a;
+            if (!reinvites_.empty()) {
+                // A retransmission of the initial final must not restore its
+                // old Contact or overwrite a later offer/answer exchange.
+                if (imsd::sip::Status(msg) == 200)
+                    a.push_back(Send(imsd::msg::BuildAck2xx(ctx_, d_, rng_.Token(20), "")));
+                return a;
+            }
             AbsorbDialog(msg);
             auto st = imsd::sip::Status(msg);
             if (!st) return a;
@@ -622,14 +651,7 @@ export namespace imsd::engine {
                     state_ = CallState::Ringing;
                     a.push_back(StateAct("outgoing"));
                 }
-                auto rseq = imsd::sip::Header(msg, "RSeq");
-                if (rseq && imsd::sip::RequiresOption(msg, "100rel") && !pracked_.contains(std::string(*rseq))) {
-                    pracked_.insert(std::string(*rseq));
-                    std::array<std::string, 1> extra = {
-                        std::format("RAck: {} {} INVITE", *rseq, d_.invCseq)};
-                    a.push_back(Send(imsd::msg::BuildInDialog(ctx_, d_, "PRACK", nextCseq_, rng_.Token(20), extra)));
-                    nextCseq_++;
-                }
+                Prack(a, msg, d_.invCseq);
                 return a;
             }
             if (code < 200)
@@ -651,8 +673,8 @@ export namespace imsd::engine {
                 // wanted — the user never hung up. Matters most when the sos
                 // attempt is answered at the wire just as the timeout fires:
                 // BYEing an answering PSAP is the worst possible outcome.
-                MediaLeg leg = ParseAnswer();
-                a.push_back(StartMediaAct(leg));
+                media_ = ParseAnswer();
+                a.push_back(StartMediaAct());
                 state_ = CallState::Active;
                 a.push_back(StateAct("accepted"));
                 return a;
@@ -695,6 +717,10 @@ export namespace imsd::engine {
             if (method == "ACK")
                 return a;   // ACK is never responded to (RFC 3261 17.1.1.2)
             std::string_view body = imsd::sip::Body(msg);
+            if (holdPending_ && (method == "INVITE" || (method == "UPDATE" && !body.empty()))) {
+                a.push_back(Respond(imsd::msg::BuildInviteResponse(ctx_, msg, 491, "Request Pending", d_.itag)));
+                return a;
+            }
             if (body.contains("m=audio")) answerSdp_ = std::string(body);
             if (direction_ == Direction::Incoming && state_ == CallState::Incoming) {
                 if (method == "CANCEL") {
@@ -714,16 +740,32 @@ export namespace imsd::engine {
             }
             if (method == "UPDATE" || method == "INVITE") {
                 std::optional<std::string> ans;
-                if (direction_ == Direction::Incoming) {
+                if (state_ == CallState::Held) {
+                    // A refresh cannot resume a locally held stream. If
+                    // both endpoints are holding, neither sends media.
+                    if (method == "INVITE" || body.contains("m=audio")) {
+                        using D = imsd::sdp::Direction;
+                        const auto dir = imsd::sdp::AudioDirection(body);
+                        const auto response = dir == D::SendOnly || dir == D::Inactive ? D::Inactive : D::SendOnly;
+                        if (imsd::sdp::AudioDirection(localSdp_) != response) {
+                            ++version_;
+                            localSdp_ = MediaSdp(response);
+                        }
+                        ans = localSdp_;
+                    }
+                } else if (direction_ == Direction::Incoming || !reinvites_.empty()) {
                     // session-refresh: re-state the answer we gave if the
                     // refresh carries an offer; a bodyless refresh gets a
                     // bodyless 200 (RFC 3311/4028)
-                    if (body.contains("m=audio")) ans = localSdp_;
+                    if (body.contains("m=audio")) {
+                        if (localSdp_.empty()) localSdp_ = MediaSdp(imsd::sdp::Direction::SendRecv);
+                        ans = localSdp_;
+                    }
                 } else {
                     imsd::sdp::Offer offer;
                     offer.local = ctx_.local;
                     offer.rtpPort = rtpPort_;
-                    offer.sessionId = rng_.UInt(1000000, 9999999);
+                    offer.sessionId = sessionId_ = version_ = rng_.UInt(1000000, 9999999);
                     offer.precond = precond_;
                     offer.currRemote = "sendrecv";
                     offer.codecs = codecs_;
@@ -761,9 +803,8 @@ export namespace imsd::engine {
                 Append(a, Finish("local-hangup", "rejected (486 sent)"));
                 return a;
             }
-            if (state_ == CallState::Active) {
-                nextCseq_++;
-                a.push_back(Send(imsd::msg::BuildInDialog(ctx_, d_, "BYE", nextCseq_, rng_.Token(20))));
+            if (state_ == CallState::Active || state_ == CallState::Held) {
+                a.push_back(Bye());
                 Append(a, Finish("local-hangup", "HangUp; BYE sent"));
             } else if (state_ == CallState::Dialing || state_ == CallState::Ringing) {
                 // even when a deadline already CANCELled: the user's intent
@@ -804,15 +845,19 @@ export namespace imsd::engine {
                 sent += u;
             }
             if (sent.empty()) return a;
+            if (holdPending_) {
+                a.push_back(LogAct(std::format("call {}: DTMF dropped during re-INVITE", uni_)));
+                return a;
+            }
             if (state_ != CallState::Active) {
                 a.push_back(LogAct(std::format("call {}: DTMF '{}' dropped: the call is {}", uni_, sent, engine::StateStr(state_))));
                 return a;
             }
-            if (!dtmfPt_) {
+            if (!media_.dtmfPt) {
                 a.push_back(LogAct(std::format("call {}: DTMF '{}' dropped: no telephone-event negotiated for this call", uni_, sent)));
                 return a;
             }
-            a.push_back(LogAct(std::format("call {}: DTMF '{}' -> media leg (telephone-event pt {})", uni_, sent, *dtmfPt_)));
+            a.push_back(LogAct(std::format("call {}: DTMF '{}' -> media leg (telephone-event pt {})", uni_, sent, *media_.dtmfPt)));
             a.push_back(Action{Action::Type::SendDtmf, sent});
             return a;
         }
@@ -831,16 +876,16 @@ export namespace imsd::engine {
         std::vector<Action> OnMediaExit(int code) {
             std::vector<Action> a;
             if (state_ != CallState::Active) return a;
-            nextCseq_++;
-            a.push_back(Send(imsd::msg::BuildInDialog(ctx_, d_, "BYE", nextCseq_, rng_.Token(20))));
+            a.push_back(Bye());
             Append(a, Finish("remote-hangup", code == 3 ? "far-end hangup (downlink RTP stopped); BYE sent" : std::format("media leg died (code {}); BYE sent", code)));
             return a;
         }
 
-        // A setup deadline fired (never armed once Active).
+        // A setup or re-INVITE deadline fired.
         std::vector<Action> OnDeadline() {
             std::vector<Action> a;
-            if (state_ == CallState::Active) return a;
+            if (holdPending_) return HoldFailed("deadline expired");
+            if (state_ == CallState::Active || state_ == CallState::Held || Terminated()) return a;
             if (direction_ == Direction::Incoming) {
                 if (state_ == CallState::Incoming) {
                     // rang unanswered past the safety net; the missed call
@@ -884,7 +929,19 @@ export namespace imsd::engine {
         std::string reason_ = "outgoing";
         std::string invite_;    // incoming only: the inbound INVITE verbatim
         std::string last180_;   // incoming only: our provisional, for retransmits
-        std::string localSdp_;  // incoming only: the SDP answer we sent
+        std::string localSdp_;  // our answer to the caller, or our latest accepted re-offer
+        std::string offered_, earlyAnswer_;
+        std::uint64_t sessionId_ = 0, version_ = 0;
+        bool holdPending_ = false;
+        struct Reinvite {
+            int cseq;
+            std::string branch;
+            std::string ack;
+            bool Matches(std::string_view msg, std::string_view id) const {
+                return imsd::sip::ResponseOf(msg, id, std::format("{} INVITE", cseq));
+            }
+        };
+        std::deque<Reinvite> reinvites_;
         imsd::msg::Dialog d_;
         int nextCseq_ = 2;
         bool cancelled_ = false;
@@ -904,7 +961,116 @@ export namespace imsd::engine {
         int minSeAgain_ = 0;   // INVITEs sent again for a 422 under this Call-ID
         std::set<std::string> pracked_;
         std::string answerSdp_;
-        std::optional<int> dtmfPt_;    // the running leg's telephone-event pt, set at media start
+        MediaLeg media_;
+
+        void Prack(std::vector<Action>& a, std::string_view msg, int inviteCseq) {
+            auto rseq = imsd::sip::Header(msg, "RSeq");
+            if (!rseq || !imsd::sip::RequiresOption(msg, "100rel") || !pracked_.emplace(*rseq).second) return;
+            std::array<std::string, 1> extra = {std::format("RAck: {} {} INVITE", *rseq, inviteCseq)};
+            a.push_back(Send(imsd::msg::BuildInDialog(ctx_, d_, "PRACK", nextCseq_++, rng_.Token(20), extra)));
+        }
+
+        Action Bye() {
+            // Preserve the established BYE sequence for ordinary calls.
+            if (direction_ == Direction::Outgoing && reinvites_.empty()) nextCseq_++;
+            return Send(imsd::msg::BuildInDialog(ctx_, d_, "BYE", nextCseq_, rng_.Token(20)));
+        }
+
+        // RFC 3264 §8.4: keep the current stream, its format and local
+        // transport. The SDP origin version advances even on a retry.
+        std::string MediaSdp(imsd::sdp::Direction direction) const {
+            imsd::sdp::AnswerSpec spec;
+            spec.local = ctx_.local;
+            spec.rtpPort = rtpPort_;
+            spec.sessionId = sessionId_;
+            spec.version = version_;
+            spec.payloadType = media_.payloadType;
+            spec.octetAlign = media_.octetAlign;
+            spec.codec = media_.codec;
+            spec.dtmfPt = media_.dtmfPt;
+            spec.direction = direction;
+            return imsd::sdp::BuildAnswer(spec);
+        }
+
+        std::vector<Action> HoldFailed(std::string_view why) {
+            if (!holdPending_) return {};
+            holdPending_ = false;
+            const bool hold = state_ == CallState::Active;
+            return {LogAct(std::format("call {}: {} failed: {}", uni_, hold ? "hold" : "resume", why)),
+                    StateAct(hold ? "hold-failed" : "resume-failed")};
+        }
+
+        std::vector<Action> OnReinviteResponse(Reinvite& tx, std::string_view msg) {
+            const int code = *imsd::sip::Status(msg);
+            const bool current = holdPending_ && &tx == &reinvites_.back();
+            std::vector<Action> a;
+            auto body = imsd::sip::Body(msg);
+            auto type = imsd::sip::Header(msg, "Content-Type").value_or("");
+            type = imsd::sip::Trim(type.substr(0, type.find(';')));
+            const std::string_view sdp = "application/sdp";
+            const bool isSdp = type.size() == sdp.size() && imsd::sip::IEqualsPrefix(type, sdp);
+            if (code < 200) {
+                if (current && code > 100) {
+                    Prack(a, msg, tx.cseq);
+                    // A reliable 1xx may already carry the answer. Only
+                    // this transaction's PRACKed SDP can stand in for it.
+                    if (!a.empty() && isSdp && earlyAnswer_.empty()) earlyAnswer_ = body;
+                }
+                return a;
+            }
+            if (!tx.ack.empty()) return {Send(tx.ack)};
+            auto dialog = d_;
+            dialog.invCseq = tx.cseq;
+            dialog.invBranch = tx.branch;
+            auto to = imsd::sip::Header(msg, "To").value_or("");
+            if (code < 300) {
+                // A 2xx may refresh the target. It cannot change the route
+                // set, and a late answer cannot resurrect the media leg.
+                if (auto ct = imsd::sip::HeaderUri(msg, "Contact")) dialog.remoteTarget = *ct;
+                tx.ack = imsd::msg::BuildAck2xx(ctx_, dialog, rng_.Token(20), to);
+            } else {
+                tx.ack = imsd::msg::BuildAckNon2xx(ctx_, dialog, to, true);
+            }
+            a.push_back(Send(tx.ack));
+            if (!current) return a;
+            if (code >= 300) {
+                const auto why = std::format("re-INVITE final {}", code);
+                if (code == 481 || code == 408) Append(a, Finish("remote-hangup", why));
+                else Append(a, HoldFailed(why));
+                return a;
+            }
+            d_.remoteTarget = dialog.remoteTarget;
+            const bool hold = state_ == CallState::Active;
+            if (body.empty()) body = earlyAnswer_;
+            else if (!isSdp) body = {};
+            const auto dir = imsd::sdp::AudioDirection(body);
+            const bool accepted = hold ? (dir == imsd::sdp::Direction::RecvOnly || dir == imsd::sdp::Direction::Inactive)
+                                       : dir == imsd::sdp::Direction::SendRecv;
+            MediaLeg leg = ParseAnswer(body);
+            if (!accepted || !leg.Valid() || leg.remotePort > 65535 ||
+                leg.payloadType != media_.payloadType || leg.codec != media_.codec ||
+                leg.octetAlign != media_.octetAlign || (leg.dtmfPt && leg.dtmfPt != media_.dtmfPt) ||
+                (!hold && (leg.remoteIp == "0.0.0.0" || leg.remoteIp == "::"))) {
+                Append(a, HoldFailed("incompatible SDP answer"));
+                return a;
+            }
+            holdPending_ = false;
+            localSdp_ = std::move(offered_);
+            if (hold) {
+                state_ = CallState::Held;
+                // No music source. Closing the media leg silences both
+                // directions and disarms its RTP inactivity watchdog.
+                a.push_back(Action{Action::Type::StopMedia});
+            } else {
+                state_ = CallState::Active;
+                leg.dtmfRxPt = leg.dtmfPt;
+                media_ = std::move(leg);
+                a.push_back(StartMediaAct());
+            }
+            a.push_back(LogAct(std::format("call {}: {}", uni_, hold ? "held" : "resumed")));
+            a.push_back(StateAct(hold ? "held" : "resumed"));
+            return a;
+        }
 
         // Fresh dialog identity for the current attempt. A fallback INVITE
         // after a final response is a new transaction AND a clean new dialog
@@ -1029,8 +1195,10 @@ export namespace imsd::engine {
             if (body.contains("m=audio")) answerSdp_ = std::string(body);
         }
 
-        MediaLeg ParseAnswer() const {
-            imsd::sdp::Answer ans = imsd::sdp::ParseAnswer(answerSdp_, codecs_);
+        MediaLeg ParseAnswer() const { return ParseAnswer(answerSdp_); }
+
+        MediaLeg ParseAnswer(std::string_view sdp) const {
+            imsd::sdp::Answer ans = imsd::sdp::ParseAnswer(sdp, codecs_);
             MediaLeg leg;
             leg.remoteIp = ans.ip;
             leg.remotePort = ans.port < 0 ? 0 : ans.port;
@@ -1055,6 +1223,7 @@ export namespace imsd::engine {
         // `detail` carries the SIP-level cause when the caller knows it.
         std::vector<Action> Finish(std::string_view reason, std::string_view detail = "") {
             state_ = CallState::Terminated;
+            holdPending_ = false;
             reason_ = std::string(reason);
             std::vector<Action> a;
             a.push_back(LogAct(detail.empty() ? std::format("call {} ended: {}", uni_, reason) : std::format("call {} ended: {} — {}", uni_, reason, detail)));
@@ -1084,10 +1253,9 @@ export namespace imsd::engine {
             a.reason = reason_;
             return a;
         }
-        Action StartMediaAct(const MediaLeg& leg) {
-            dtmfPt_ = leg.dtmfPt;
+        Action StartMediaAct() const {
             Action a{Action::Type::StartMedia};
-            a.media = leg;
+            a.media = media_;
             return a;
         }
         Action Deadline(double s) {

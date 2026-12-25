@@ -20,6 +20,10 @@ constexpr char Xml[] = R"xml(
     </method>
     <method name="Accept"><arg type="s" name="uni" direction="in"/></method>
     <method name="HangUp"><arg type="s" name="uni" direction="in"/></method>
+    <method name="SetHeld">
+      <arg type="s" name="uni" direction="in"/>
+      <arg type="b" name="held" direction="in"/>
+    </method>
     <method name="SendDtmf">
       <arg type="s" name="uni" direction="in"/>
       <arg type="s" name="tones" direction="in"/>
@@ -104,7 +108,14 @@ void Provider::Dispatch(GDBusMethodInvocation* inv) {
     if (method == "GetCalls") {
         GVariantBuilder b;
         g_variant_builder_init(&b, G_VARIANT_TYPE("aa{sv}"));
-        for (const auto& [uni, call] : calls_) AddCall(b, call);
+        for (const auto& [uni, call] : calls_) {
+            if (hold_ && hold_->uni == uni && call.state == "active") {
+                auto view = call;
+                if (hold_->held) view.state = "held";
+                view.reason = hold_->reason;
+                AddCall(b, view);
+            } else AddCall(b, call);
+        }
         if (pending_) AddCall(b, *pending_);
         return g_dbus_method_invocation_return_value(inv, g_variant_new("(aa{sv})", &b));
     }
@@ -125,11 +136,23 @@ void Provider::Dispatch(GDBusMethodInvocation* inv) {
     auto it = calls_.find(uni);
     const CallInfo* call = it != calls_.end() ? &it->second :
                            pending_ && pending_->uni == uni ? &*pending_ : nullptr;
+    const bool held = hold_ && hold_->uni == uni && hold_->held;
+    const bool pending = hold_ && hold_->uni == uni && hold_->pending;
     if (!call || call->state == "terminated" || (method == "Accept" && call->state != "incoming") ||
-        (method == "SendDtmf" && call->state != "active"))
+        (method == "SendDtmf" && (call->state != "active" || held || pending)))
         return g_dbus_method_invocation_return_dbus_error(inv, "org.freedesktop.DBus.Error.Failed", "No such call in the required state");
     if (method == "Accept") engine_.Accept(uni);
     else if (method == "HangUp") engine_.HangUp(uni);
+    else if (method == "SetHeld") {
+        gboolean requested;
+        g_variant_get_child(params, 1, "b", &requested);
+        if (pending || call->state != "active" || held == bool(requested))
+            return g_dbus_method_invocation_return_dbus_error(inv, "org.freedesktop.DBus.Error.Failed", "Invalid hold transition");
+        // A retry must not see the previous failure on the first read
+        // after this acknowledgment, even if the engine is still busy.
+        hold_ = Hold{uni, held, true, held ? "held" : "accepted"};
+        engine_.SetHeld(uni, requested);
+    }
     else if (method == "SendDtmf") {
         const char* tones;
         g_variant_get_child(params, 1, "&s", &tones);
@@ -169,8 +192,19 @@ void Provider::Start(GDBusConnection* bus) {
         this, nullptr);
 }
 
+bool Provider::HoldResult(const std::string& uni, const std::string& state, const std::string& reason) {
+    if (reason != "held" && reason != "resumed" && reason != "hold-failed" && reason != "resume-failed")
+        return false;
+    if (hold_ && hold_->pending && hold_->uni == uni) {
+        hold_ = Hold{uni, state == "held", false, reason};
+        Changed();
+    }
+    return true;
+}
+
 void Provider::Changed() {
     if (pending_ && calls_.contains(pending_->uni)) pending_.reset();
+    if (hold_ && (!calls_.contains(hold_->uni) || calls_.at(hold_->uni).state != "active")) hold_.reset();
     if (active_) g_dbus_connection_emit_signal(bus_, manager_.c_str(), Path, Name, "Changed", nullptr, nullptr);
 }
 

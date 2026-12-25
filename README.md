@@ -53,6 +53,14 @@ network from ModemManager and requests roaming permission for the IMS
 bearer only when the modem is already roaming. A change of operator or
 roaming status ends the session. ModemManager continues to handle SMS.
 
+The optional Gen93 transport (`--check-transport` or `--gen93`) addresses
+the first subscription. The same unlocked SIM must stay selected and
+pass the plugin's card probe. If ModemManager publishes a primary slot or
+a slot list, it must agree with the first subscription. Kernels reporting
+per-subscription events must attribute the sole USIM detection to index
+zero. Older kernels provide totals only. Normal startup uses AT activation
+and leaves this transport unused.
+
 For a modem that appears after service startup, run `imsd --wait-ready`
 with `IMSD_BACKEND=mtk-soc`. The process waits for ModemManager, an unlocked SIM,
 a registered LTE modem, the operator and the private card socket.

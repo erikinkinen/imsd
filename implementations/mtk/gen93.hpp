@@ -8,13 +8,29 @@
 namespace imsd::mtk_soc::gen93 {
 
 using Fields = std::map<std::string, std::string>;
+
+// Pin the reporting format across the card probe, the asynchronous
+// ModemManager callback and the active bearer. Never fall back to totals
+// if indexed evidence disappears between two snapshots.
+struct Transport {
+    std::string md1;
+    bool indexed;
+
+    explicit Transport(const std::string& path);
+
+    Fields Status(bool receiving = false) const;
+};
+
+// Both request builders target the first subscription. ModemManager
+// numbers slots from one and uses zero when no position was reported.
+inline constexpr unsigned WireIndex = 0;
 bool HasActivation(const std::string& md1);
-Fields ReadStatus(const std::string& md1, bool receiving = false);
-void CheckReady(const Fields& f);
-void Prepare(const std::string& md1, const std::function<bool()>& stopping,
+void CheckSlot(unsigned primary);
+void CheckSession(const Transport& transport, bool connected);
+void Prepare(const Transport& transport, const std::function<bool()>& stopping,
              const std::function<void()>& checkCard);
-char Activate(const std::string& md1, int peer, const std::function<bool()>& done);
-void Connect(const std::string& md1, const std::string& path, const std::string& bearer,
+char Activate(const Transport& transport, int peer, const std::function<bool()>& done);
+void Connect(const Transport& transport, const std::string& path, const std::string& bearer,
              pid_t pid, const std::function<bool()>& stopping, const std::function<bool()>& ownsName,
              const std::function<void()>& connect);
 

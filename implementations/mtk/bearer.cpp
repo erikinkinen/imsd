@@ -149,11 +149,27 @@ bool Bearer::RemovedWithModem() const noexcept {
     } catch (...) { return false; }
 }
 
+void Bearer::CheckSubscription(const mm::Value& modem) const {
+    mm::Check(UnlockedSim(modem) == sim_);
+    management::CheckSlot(mm::ProfileNumber(modem, "PrimarySimSlot"));
+    mm::Value slots(g_variant_lookup_value(modem.get(), "SimSlots", nullptr), g_variant_unref);
+    if (!slots) return;
+    mm::Check(g_variant_is_of_type(slots.get(), G_VARIANT_TYPE("ao")));
+    if (!g_variant_n_children(slots.get())) return;
+    mm::Check(management::WireIndex < g_variant_n_children(slots.get()));
+    const char* selected;
+    g_variant_get_child(slots.get(), management::WireIndex, "&o", &selected);
+    mm::Check(sim_ == selected);
+}
+
 mm::Value Bearer::Registered(bool imsConnected, bool* needsAttach) const {
     mm::Check(!stopping_() && Owner() == owner_);
     auto modem = Properties(modem_, mm::Modem);
     CheckPlatform(modem);
-    if (!sim_.empty()) mm::Check(UnlockedSim(modem) == sim_);
+    if (transport_) {
+        CheckSubscription(modem);
+        management::CheckSession(*transport_, imsConnected);
+    } else if (!sim_.empty()) mm::Check(UnlockedSim(modem) == sim_);
     auto reg = Properties(modem_, mm::Gpp);
     auto state = State(modem);
     mm::Check((state == 11 || (!imsConnected && state == 8)) && mm::RegisteredNetwork(reg) == network_);
@@ -276,23 +292,26 @@ Handoff Bearer::CurrentHandoff() const {
     return data;
 }
 
-void Bearer::Activate(bool gen) {
+void Bearer::Activate() {
     auto connect = [&] {
-        if (peer_) Idle();
+        if (peer_ || transport_) Idle();
         mm::Check(!stopping_() && Owner() == owner_);
         Call(path_.c_str(), mm::Session, "Connect", nullptr, "()", 190);
         mm::Check(!stopping_() && Owner() == owner_);
     };
     auto target = files_.dir + "/at-bearer";
-    if (gen) {
+    if (transport_) {
         struct stat st{};
         mm::Check(lstat(target.c_str(), &st) < 0 && errno == ENOENT);
         if (management::HasActivation(files_.md1)) {
             // ModemManager may relinquish the bus name while its process
             // and the kernel control socket both remain alive.
-            management::Connect(files_.md1, files_.dir + "/activate", path_,
+            management::Connect(*transport_, files_.dir + "/activate", path_,
                            Credential("GetConnectionUnixProcessID"), stopping_,
-                           [&] { return Owner() == owner_; }, connect);
+                           [&] {
+                               CheckSubscription(Properties(modem_, mm::Modem));
+                               return Owner() == owner_;
+                           }, connect);
         } else connect();
         return;
     }
@@ -337,8 +356,11 @@ void Bearer::Connect(bool gen, bool transportOnly, int waitFd, bool autoAttach) 
     } else {
         SelectModem();
         if (gen || transportOnly) {
-            Idle();
-            management::Prepare(files_.md1, stopping_, card);
+            auto modem = Idle();
+            sim_ = UnlockedSim(modem);
+            CheckSubscription(modem);
+            transport_.emplace(files_.md1);
+            management::Prepare(*transport_, stopping_, card);
             Idle();
             if (transportOnly) return;
         } else card();
@@ -360,7 +382,7 @@ void Bearer::Connect(bool gen, bool transportOnly, int waitFd, bool autoAttach) 
     path_ = path;
     try {
         Idle();
-        Activate(gen);
+        Activate();
         auto data = CurrentHandoff();
         local = std::move(data.local);
         servers = std::move(data.servers);

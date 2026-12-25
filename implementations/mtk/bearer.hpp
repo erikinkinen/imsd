@@ -34,6 +34,7 @@ class Bearer : private mm::Client {
     bool autoAttach_{};
     std::function<bool()> stopping_, probeCard_;
     Runtime files_;
+    std::optional<management::Transport> transport_;
 
     bool HandoffGone() const noexcept;
 
@@ -42,6 +43,11 @@ class Bearer : private mm::Client {
     // from ObjectManager. Require GDBus's empty node for the old path,
     // since GetAll can return UnknownMethod even on an exported object.
     bool RemovedWithModem() const noexcept;
+
+    // MM slot numbers start at one. Current single-subscription plugins
+    // can omit the slot inventory or publish zero for an unknown primary.
+    // The pinned, unlocked SIM and the independent card probe remain required.
+    void CheckSubscription(const mm::Value& modem) const;
 
     mm::Value Registered(bool imsConnected, bool* needsAttach = nullptr) const;
 
@@ -57,7 +63,7 @@ class Bearer : private mm::Client {
 
     Handoff CurrentHandoff() const;
 
-    void Activate(bool gen);
+    void Activate();
 
 public:
     std::string local;

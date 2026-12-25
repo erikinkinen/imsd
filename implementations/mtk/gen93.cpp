@@ -22,7 +22,36 @@ bool HasActivation(const std::string& md1) {
     return std::filesystem::exists(md1 + "/ims_activate");
 }
 
-Fields ReadStatus(const std::string& md1, bool receiving) {
+static std::uint32_t Count(const Fields& f, const std::string& key) {
+    auto& text = f.at(key);
+    std::uint32_t count;
+    auto end = text.data() + text.size();
+    auto parsed = std::from_chars(text.data(), end, count);
+    Check(parsed.ec == std::errc{} && parsed.ptr == end &&
+          (text.size() == 1 || text.front() != '0'));
+    return count;
+}
+
+void CheckSlot(unsigned primary) {
+    Check(primary == 0 || primary == WireIndex + 1);
+}
+
+// The Gen93 IMC and IMSM request builders address wire index 0. Older
+// kernels expose only totals. A partial indexed report cannot prove which
+// subscription supplied the USIM indication, even when the totals match.
+static void CheckSubscription(const Fields& f) {
+    auto indexed = std::ranges::count_if(f, [](const auto& pair) { return pair.first.starts_with("wire"); });
+    if (!indexed) return;
+    Check(indexed == 8);
+    for (auto key : {"state", "insert", "usim", "isim"}) {
+        auto first = Count(f, std::string("wire0_") + key);
+        auto second = Count(f, std::string("wire1_") + key);
+        Check(std::uint64_t(first) + second == Count(f, key));
+    }
+    Check(f.at("wire0_usim") == "1");
+}
+
+static Fields ReadStatus(const std::string& md1, bool receiving = false) {
     std::ifstream input(md1 + "/ims");
     Fields fields;
     for (std::string value; input >> value;) {
@@ -30,16 +59,31 @@ Fields ReadStatus(const std::string& md1, bool receiving) {
         Check(sep != std::string::npos && sep && sep + 1 < value.size());
         Check(fields.emplace(value.substr(0, sep), value.substr(sep + 1)).second);
     }
-    Check(input.eof() && fields.at("online") == "1" && fields.at("usim") == "1");
+    Check(input.eof() && !input.bad() && fields.at("online") == "1" && fields.at("usim") == "1");
+    CheckSubscription(fields);
     for (auto key : {"invalid", "malformed", "isim", "timed_out"})
         Check(fields.at(key) == "0");
     if (!receiving) Check(fields.at("partial") == "0" && fields.at("pdn") == "0");
     return fields;
 }
 
-void CheckReady(const Fields& f) {
+Transport::Transport(const std::string& path)
+    : md1(path), indexed(ReadStatus(path).contains("wire0_usim")) {}
+
+Fields Transport::Status(bool receiving) const {
+    auto f = ReadStatus(md1, receiving);
+    Check(f.contains("wire0_usim") == indexed);
+    return f;
+}
+
+static void CheckReady(const Fields& f) {
     Check(f.at("protocol") == "compatible" && f.at("version") == "1" &&
           f.at("queued") == "0" && f.at("sent") == "1" && f.at("consumed") == "1");
+}
+
+void CheckSession(const Transport& transport, bool connected) {
+    auto status = transport.Status(connected);
+    if (connected) CheckReady(status);
 }
 
 static void Request(const std::string& path) {
@@ -47,18 +91,18 @@ static void Request(const std::string& path) {
     Check(file.fd >= 0 && write(file.fd, "1\n", 2) == 2);
 }
 
-void Prepare(const std::string& md1, const std::function<bool()>& stopping,
+void Prepare(const Transport& transport, const std::function<bool()>& stopping,
              const std::function<void()>& checkCard) {
     auto wait = [&] {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
         Check(!stopping());
-        return ReadStatus(md1);
+        return transport.Status();
     };
-    auto f = ReadStatus(md1);
+    auto f = transport.Status();
     if (f.at("protocol") == "idle") {
         Check(f.at("version") == "0" && f.at("sent") == "0" &&
               f.at("queued") == "0" && f.at("consumed") == "0" && !stopping());
-        Request(md1 + "/ims_get_version");
+        Request(transport.md1 + "/ims_get_version");
         for (int i = 0; i < 25; ++i) {
             f = wait();
             if (f.at("protocol") != "queued" && f.at("protocol") != "pending") break;
@@ -66,11 +110,11 @@ void Prepare(const std::string& md1, const std::function<bool()>& stopping,
     }
     Check(f.at("protocol") == "compatible" && f.at("version") == "1");
     checkCard();
-    f = ReadStatus(md1);
+    f = transport.Status();
     Check(f.at("protocol") == "compatible" && f.at("version") == "1");
     if (f.at("sent") == "0") {
         Check(f.at("queued") == "0" && f.at("consumed") == "0" && !stopping());
-        Request(md1 + "/ims_usim_ready");
+        Request(transport.md1 + "/ims_usim_ready");
         for (int i = 0; i < 15; ++i) {
             f = wait();
             if (f.at("consumed") == "1") break;
@@ -79,21 +123,24 @@ void Prepare(const std::string& md1, const std::function<bool()>& stopping,
     CheckReady(f);
 }
 
-char Activate(const std::string& md1, int peer, const std::function<bool()>& done) {
-    auto f = ReadStatus(md1);
+char Activate(const Transport& transport, int peer, const std::function<bool()>& done) {
+    pollfd conn{peer, POLLIN | POLLRDHUP, 0};
+    // The owner check can block on D-Bus. Read the wire evidence after
+    // it returns and check cancellation and peer loss again at publication.
+    Check(!done() && poll(&conn, 1, 0) == 0);
+    auto f = transport.Status();
     CheckReady(f);
     Check(f.at("activation") == "idle" && f.at("activation_result") == "none");
     for (auto key : {"confirmations", "aborts", "indications", "pdn_info",
                      "pdn_change", "pdn_response", "apn_lock"})
         Check(f.at(key) == "0");
-    pollfd conn{peer, POLLIN | POLLRDHUP, 0};
     Check(!done() && poll(&conn, 1, 0) == 0);
-    Request(md1 + "/ims_activate");
+    Request(transport.md1 + "/ims_activate");
     // The driver bounds the complete exchange, including abort, at 25 s.
     auto end = std::chrono::steady_clock::now() + std::chrono::seconds(26);
     while (std::chrono::steady_clock::now() < end) {
         Check(poll(&conn, 1, 100) == 0 && !done());
-        f = ReadStatus(md1, true);
+        f = transport.Status(true);
         Check(f.at("protocol") == "compatible" && f.at("version") == "1");
         auto& state = f.at("activation");
         if (state == "pending" || state == "queued" || state == "aborting") continue;
@@ -110,7 +157,7 @@ char Activate(const std::string& md1, int peer, const std::function<bool()>& don
 
 // ModemManager may satisfy Connect without a Gen93 request. Otherwise it
 // asks once through this socket while our synchronous D-Bus call is pending.
-void Connect(const std::string& md1, const std::string& path, const std::string& bearer,
+void Connect(const Transport& transport, const std::string& path, const std::string& bearer,
              pid_t pid, const std::function<bool()>& stopping, const std::function<bool()>& ownsName,
              const std::function<void()>& connect) {
     sockaddr_un addr{};
@@ -150,7 +197,7 @@ void Connect(const std::string& md1, const std::string& path, const std::string&
                 }
                 return done();
             };
-            try { result = Activate(md1, client.fd, cancelled); }
+            try { result = Activate(transport, client.fd, cancelled); }
             catch (...) { /* The modem plugin needs a definite failure reply. */ }
             Check(send(client.fd, &result, 1, MSG_NOSIGNAL) == 1);
             accepted = result == 'C' || result == 'D';

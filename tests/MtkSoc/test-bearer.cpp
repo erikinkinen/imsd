@@ -170,7 +170,8 @@ struct Mock {
     std::atomic<bool> missing{}, noSim{}, locked{}, occupied{}, wrongDriver{};
     std::atomic<bool> failInventory{}, failAccess{}, removeAfterList{}, failIntrospection{};
     std::atomic<bool> swapped{}, swapOnCreate{}, lockOnCreate{}, swapOnRead{};
-    std::atomic<unsigned> simReads{};
+    std::atomic<unsigned> simReads{}, primarySlot{};
+    std::atomic<bool> wrongSlot{}, noSlots{}, autoGen93{};
     std::atomic<Data> data{Data::Missing}, other{Data::Missing};
     std::atomic<bool> duplicate{}, alias{}, replace{}, leak{}, race{}, inconsistent{};
 
@@ -258,11 +259,20 @@ struct Mock {
             Check(path == (name == mm::Session ? Path : Modem), "wrong properties object");
             if (name == mm::Modem) {
                 bool online = connected || Online(data) || Online(other);
-                return g_variant_new_parsed("({'Drivers': <[%s]>, 'Plugin': <%s>,"
+                mm::Value props(g_variant_new_parsed("{'Drivers': <[%s]>, 'Plugin': <%s>,"
                         "'EquipmentIdentifier': <'test'>, 'Sim': <%o>, 'UnlockRequired': <%u>,"
-                        "'State': <%i>, 'AccessTechnologies': <%u>, 'CurrentModes': <(%u, uint32 0)>},)",
+                        "'State': <%i>, 'AccessTechnologies': <%u>, 'CurrentModes': <(%u, uint32 0)>}",
                         wrongDriver ? "other" : driver.load(), plugin.load(), noSim ? "/" : (swapped ? Replacement : Primary),
-                        locked ? 2u : 1u, online != inconsistent ? 11 : 8, nonLte ? 2u : 16384u, allowed.load());
+                        locked ? 2u : 1u, online != inconsistent ? 11 : 8, nonLte ? 2u : 16384u, allowed.load()),
+                        g_variant_unref);
+                GVariantDict fields;
+                g_variant_dict_init(&fields, props.get());
+                if (!noSlots) {
+                    g_variant_dict_insert(&fields, "PrimarySimSlot", "u", primarySlot.load());
+                    g_variant_dict_insert_value(&fields, "SimSlots",
+                        g_variant_new_parsed("[%o]", wrongSlot ? Replacement : Primary));
+                }
+                return g_variant_new("(@a{sv})", g_variant_dict_end(&fields));
             }
             if (name == mm::Gpp)
                 return g_variant_new_parsed("({'OperatorCode': <%s>, 'RegistrationState': <%u>,"
@@ -325,7 +335,9 @@ struct Mock {
             return g_variant_new("(o)", Path);
         }
         if (method == "Connect") {
-            Check(created && path == Path && ReadHandoff(files.Path("at-bearer")) == Path, "wrong marker");
+            auto marker = files.Path("at-bearer");
+            Check(created && path == Path &&
+                  (autoGen93 ? !std::filesystem::exists(marker) : ReadHandoff(marker) == Path), "wrong marker");
             ++start;
             if (refuse) return nullptr;
             files.Put("imsd.env", malformed ? "broken" : Info);
@@ -978,7 +990,7 @@ void Transport() {
     auto first = Set(Set(Ready, "sent=1", "sent=0"), "consumed=1", "consumed=0");
     files.Put("ims", Set(first, "version=1 protocol=compatible", "version=0 protocol=idle"));
     int cards = 0;
-    gen93::Prepare(files.dir, [&] {
+    gen93::Prepare(gen93::Transport(files.dir), [&] {
         if (sent("ims_get_version")) files.Put("ims", sent("ims_usim_ready") ? Ready : first);
         return false;
     }, [&] {
@@ -988,7 +1000,7 @@ void Transport() {
     Check(cards == 1 && sent("ims_usim_ready"), "transport preparation");
     for (auto command : {"ims_get_version", "ims_usim_ready"}) files.Put(command, "");
     auto running = [] { return false; };
-    gen93::Prepare(files.dir, running, [&] { ++cards; });
+    gen93::Prepare(gen93::Transport(files.dir), running, [&] { ++cards; });
     Check(cards == 2 && !sent("ims_get_version") && !sent("ims_usim_ready"), "duplicate transport commands");
     for (auto [key, val] : std::vector<std::pair<std::string, std::string>>{
              {"consumed=1", "consumed=0"}, {"usim=1", "usim=0"}, {"isim=0", "isim=1"},
@@ -997,11 +1009,11 @@ void Transport() {
              {"version=1", "version=0"}, {"protocol=compatible", "protocol=incompatible"},
              {"queued=0", "queued=1"}, {"invalid=0", "invalid=0 invalid=0"}}) {
         files.Put("ims", Set(Ready, key, val));
-        Refused([&] { gen93::Prepare(files.dir, running, [] {}); });
+        Refused([&] { gen93::Prepare(gen93::Transport(files.dir), running, [] {}); });
     }
     for (auto key : {"confirmations", "aborts", "indications", "pdn_response", "pdn_info", "pdn_change", "apn_lock"}) {
         files.Put("ims", Set(Ready, std::string(key) + "=0", std::string(key) + "=1"));
-        Refused([&] { gen93::Activate(files.dir, -1, running); });
+        Refused([&] { gen93::Activate(gen93::Transport(files.dir), -1, running); });
         Check(!sent("ims_activate"), "stale activation");
     }
     auto reply = Set(Set(Ready, "activation=idle", "activation=reply"), "confirmations=0", "confirmations=1");
@@ -1014,7 +1026,7 @@ void Transport() {
         files.Put("ims_activate", "");
         files.Put("ims", Ready);
         auto activate = [&] {
-            return gen93::Activate(files.dir, server.fd, [&] {
+            return gen93::Activate(gen93::Transport(files.dir), server.fd, [&] {
                 if (sent("ims_activate")) files.Put("ims", Set(reply, "none", code));
                 return false;
             });
@@ -1027,7 +1039,7 @@ void Transport() {
         files.Put("ims", Ready);
         files.Put("ims_activate", "");
         auto connect = [&] {
-            gen93::Connect(files.dir, path, Path, getpid() + int(kind == "pid"), running,
+            gen93::Connect(gen93::Transport(files.dir), path, Path, getpid() + int(kind == "pid"), running,
                            [&] { return kind != "owner"; }, [&] {
                 if (kind == "auto") return;
                 imsd::mtk_soc::link::Fd fd(socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0));
@@ -1051,6 +1063,99 @@ void Transport() {
         else Refused(connect);
         Check(!sent("ims_activate") && !std::filesystem::exists(path), "activation rollback");
     }
+}
+
+void Subscriptions() {
+    const std::string first =
+        "state=3 insert=0 wire0_state=2 wire0_insert=0 wire0_usim=1 wire0_isim=0 "
+        "wire1_state=1 wire1_insert=0 wire1_usim=0 wire1_isim=0";
+    const std::string second =
+        "state=3 insert=0 wire0_state=1 wire0_insert=0 wire0_usim=0 wire0_isim=0 "
+        "wire1_state=2 wire1_insert=0 wire1_usim=1 wire1_isim=0";
+    Temp files;
+    auto running = [] { return false; };
+    for (auto suffix : {second, Set(first, "wire1_insert=0", ""), first + " wire1_state=1",
+                        Set(first, "state=3", "state=2"), Set(first, "wire1_usim=0", "wire1_usim=1"),
+                        Set(first, "wire1_state=1", "wire1_state=1x")}) {
+        files.Put("ims", Ready + suffix);
+        Refused([&] { gen93::Transport check(files.dir); });
+    }
+    auto pending = Set(Set(Ready, "sent=1", "sent=0"), "consumed=1", "consumed=0");
+    files.Put("ims_usim_ready", "");
+    files.Put("ims_activate", "");
+    files.Put("ims", pending + first);
+    gen93::Transport transport(files.dir);
+    for (auto suffix : {second, std::string{}}) {
+        files.Put("ims", pending + first);
+        Refused([&] {
+            gen93::Prepare(transport, running, [&] { files.Put("ims", pending + suffix); });
+        });
+        Check(!std::filesystem::file_size(files.Path("ims_usim_ready")), "stale USIM notification");
+        files.Put("ims", Ready + suffix);
+        Refused([&] { gen93::Activate(transport, -1, running); });
+        Check(!std::filesystem::file_size(files.Path("ims_activate")), "wrong activation target");
+    }
+    for (auto suffix : {first, std::string{}}) {
+        files.Put("ims", Ready + suffix);
+        for (bool disconnect : {false, true}) {
+            int peers[2];
+            Check(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, peers) == 0, "activation peer");
+            imsd::mtk_soc::link::Fd server(peers[0]), client(peers[1]);
+            int checks{};
+            Refused([&] {
+                gen93::Activate(gen93::Transport(files.dir), server.fd, [&] {
+                    if (++checks == 1) return false;
+                    if (disconnect) Check(shutdown(client.fd, SHUT_RDWR) == 0, "peer shutdown");
+                    return !disconnect;
+                });
+            });
+            Check(checks == 2 && !std::filesystem::file_size(files.Path("ims_activate")),
+                  "cancelled activation reached the modem");
+        }
+        for (std::string_view kind : {"first", "unknown", "second", "mismatch", "locked",
+                                      "replaced", "reselected", "probe"}) {
+            Mock mock;
+            mock.files.Put("ims", (kind == "reselected" ? pending : Ready) + suffix);
+            mock.files.Put("ims_usim_ready", "");
+            mock.primarySlot = kind == "second" ? 2 : 1;
+            mock.noSlots = kind == "unknown";
+            mock.wrongSlot = kind == "mismatch";
+            mock.locked = kind == "locked";
+            unsigned probes = 0;
+            Bearer bearer(running, [&] {
+                ++probes;
+                mock.swapped = kind == "replaced";
+                if (kind == "reselected") mock.primarySlot = 2;
+                return kind != "probe";
+            }, mock.Runtime());
+            auto prepare = [&] { bearer.Connect(false, true); };
+            bool ok = kind == "first" || kind == "unknown";
+            if (ok) prepare();
+            else Refused(prepare);
+            Check(probes == unsigned(ok || kind == "replaced" || kind == "reselected" || kind == "probe") &&
+                  !mock.bad && !mock.create && !std::filesystem::file_size(mock.files.Path("ims_usim_ready")),
+                  "transport card proof");
+        }
+        Mock mock;
+        mock.files.Put("ims", Ready + suffix);
+        mock.autoGen93 = true;
+        Bearer bearer(running, [] { return true; }, mock.Runtime());
+        bearer.Connect(true, false);
+        Check(bearer.Healthy(), "missing Gen93 bearer");
+        mock.primarySlot = 2;
+        Check(!bearer.Healthy() && bearer.Close() && mock.remove == 1 && mock.stop == 1 && !mock.bad,
+              "primary slot changed while active");
+    }
+    std::puts("PASS Gen93 indexed and legacy card proof, changed selection and pre-publication cancellation");
+    // The AT bearer delegates subscription selection to the modem plugin.
+    Mock at;
+    at.primarySlot = 2;
+    at.wrongSlot = true;
+    Bearer bearer(running, [] { return true; }, at.Runtime());
+    bearer.Connect(false, false);
+    Check(bearer.Healthy() && bearer.Close() && !at.bad && at.remove == 1 && at.stop == 1,
+          "Gen93 guard affected AT activation");
+    std::puts("PASS AT activation with the second SIM selected and no Gen93 status file");
 }
 
 void Platforms() {
@@ -1324,6 +1429,7 @@ int main() {
     HandoffTests();
     MmsProfiles();
     Transport();
+    Subscriptions();
     Platforms();
     Registration();
     Lifecycle();

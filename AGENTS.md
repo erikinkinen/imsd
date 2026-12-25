@@ -1519,6 +1519,15 @@ for an idle modem without sending SIP. `--gen93` selects the optional
 Gen93 activation path for a live session. Normal startup uses AT activation
 through the plugin and leaves debugfs alone.
 
+The Gen93 requests address wire index 0. If `ims` supplies indexed
+counters, both indices must account for the state, insert, USIM and
+ISIM totals. Only index 0 may have the single USIM detection. The
+unlocked SIM object must stay selected and agree with any ModemManager
+slot information, including on kernels that report totals only. A change
+of reporting format fails the session. Tests cover partial reports,
+cancellation before activation, changed subscriptions and the legacy
+aggregate format. The card probe remains mandatory in either format.
+
 ## 6. Code style
 
 No linter since 1.2.0: the Catcrafts house-style rules (Crafter.LintRules)

@@ -8,6 +8,7 @@
 #include <unistd.h>
 
 import std;
+import Imsd;
 
 #include "mtk/bearer.hpp"
 #include "io.hpp"
@@ -22,17 +23,6 @@ using mm::Number;
 using mm::ProfileNumber;
 using mm::Text;
 using mm::Value;
-
-static void CheckPlatform(const Value& modem) {
-    auto plugin = Text(modem, "Plugin");
-    auto drivers = Field(modem, "Drivers", "as");
-    GVariantIter iter;
-    g_variant_iter_init(&iter, drivers.get());
-    const char* driver;
-    while (g_variant_iter_next(&iter, "&s", &driver))
-        if (Supports(plugin, driver)) return;
-    throw std::runtime_error("unsupported MediaTek SoC modem");
-}
 
 static void CheckImsProfile(const Value& bearer, bool allowRoaming) {
     auto props = Field(bearer, "Properties", "a{sv}");
@@ -88,17 +78,14 @@ bool DataConnected(const Value& bearer) {
     return true;
 }
 
-Handoff ParseHandoff(const std::string& data, const Value& bearer, bool allowRoaming) {
-    Check(data.size() < 512 && data.find('\0') == std::string::npos);
-    std::istringstream input(data);
-    std::map<std::string, std::string> env;
-    for (std::string line; std::getline(input, line);) {
-        auto sep = line.find('=');
-        Check(sep != std::string::npos && sep && sep + 1 < line.size());
-        Check(env.emplace(line.substr(0, sep), line.substr(sep + 1)).second);
-    }
-    Check(env.size() == 4 && env.at("DEV") == Device && env.at("PCSCF_DISCOVERY") == "found");
-    Handoff result{env.at("LOCAL"), {}};
+Handoff ParseHandoff(const Value& data, const std::string& path, const Value& bearer, bool allowRoaming) {
+    Check(g_variant_is_of_type(data.get(), G_VARIANT_TYPE("(ossas)")));
+    const char *actual, *device, *local;
+    GVariant* list;
+    g_variant_get(data.get(), "(&o&s&s@as)", &actual, &device, &local, &list);
+    Value proxies(list, g_variant_unref);
+    Check(path == actual && std::string_view(device) == Device);
+    Handoff result{local, {}};
     auto ip = Field(bearer, "Ip6Config", "a{sv}");
     CheckImsProfile(bearer, allowRoaming);
     Check(Flag(bearer, "Connected") && Text(bearer, "Interface") == Device &&
@@ -107,10 +94,10 @@ Handoff ParseHandoff(const std::string& data, const Value& bearer, bool allowRoa
         Check(Number(ip, "method") == 3 && Number(ip, "prefix") == 64);
     else
         Check(ValidAddress(result.local) && Number(ip, "method") == 2 && Number(ip, "prefix") == 128);
-    auto& list = env.at("PCSCF_DISCOVERED");
-    Check(list.back() != ',');
-    std::istringstream servers(list);
-    for (std::string server; std::getline(servers, server, ',');) {
+    GVariantIter servers;
+    g_variant_iter_init(&servers, proxies.get());
+    const char* server;
+    while (g_variant_iter_next(&servers, "&s", &server)) {
         Check(ValidAddress(server) && server != result.local && result.servers.size() < Platform::ProxyCount &&
               (result.servers.empty() || result.servers.front() != server));
         result.servers.push_back(server);
@@ -119,20 +106,15 @@ Handoff ParseHandoff(const std::string& data, const Value& bearer, bool allowRoa
     return result;
 }
 
-std::string ReadHandoff(const std::string& path) {
-    link::Fd file(open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
-    struct stat st{};
-    Check(file.fd >= 0 && fstat(file.fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == geteuid() &&
-          (st.st_mode & 07777) == 0600 && st.st_size > 0 && st.st_size < 512);
-    char data[512];
-    ssize_t size = read(file.fd, data, sizeof(data));
-    Check(size == st.st_size);
-    return std::string(data, static_cast<std::size_t>(size));
+Value Bearer::Snapshot() const {
+    return Call(modem_.c_str(), MtkIms, "GetBearer", nullptr, "(ossas)");
 }
 
 bool Bearer::HandoffGone() const noexcept {
-    struct stat st{};
-    return lstat(files_.handoff.c_str(), &st) < 0 && errno == ENOENT;
+    try {
+        Value empty(g_variant_ref_sink(g_variant_new("(ossas)", "/", "", "", nullptr)), g_variant_unref);
+        return g_variant_equal(Snapshot().get(), empty.get());
+    } catch (...) { return false; }
 }
 
 bool Bearer::RemovedWithModem() const noexcept {
@@ -145,7 +127,7 @@ bool Bearer::RemovedWithModem() const noexcept {
             g_dbus_node_info_new_for_xml(g_variant_get_string(xml.get(), nullptr), nullptr),
             g_dbus_node_info_unref);
         return node && !(node->interfaces && node->interfaces[0]) &&
-               !(node->nodes && node->nodes[0]) && HandoffGone();
+               !(node->nodes && node->nodes[0]);
     } catch (...) { return false; }
 }
 
@@ -229,55 +211,38 @@ void Bearer::Attach() const {
 }
 
 void Bearer::Discover(int waitFd) {
-    mm::Discovery changes(bus_.get(), files_.handoff, Platform::CardSocket, waitFd);
+    mm::Discovery changes(bus_.get(), waitFd);
     std::tuple<std::string, std::string, std::string> attempted;
-    unsigned refused{};
     for (;;) {
         if (stopping_()) throw mm::DiscoveryStopped{};
-        peer_ = 0;
         sim_.clear();
         bool attach = false;
-        if (changes.CardReady()) {
-            try {
-                SelectModem();
-                sim_ = UnlockedSim(Idle(&attach));
-                auto pid = Credential("GetConnectionUnixProcessID");
-                bool confirm = false;
-                Idle(&confirm);
-                mm::Check(pid && attach == confirm && changes.CardReady() && Owner() == owner_ && !stopping_());
-                peer_ = pid;
-            } catch (const std::runtime_error&) {
-                // A missing service, interface, SIM or operator can
-                // become available independently during cold boot.
-            }
+        try {
+            SelectModem();
+            sim_ = UnlockedSim(Idle(&attach));
+            bool confirm = false;
+            Idle(&confirm);
+            mm::Check(attach == confirm && Owner() == owner_ && !stopping_());
+        } catch (const std::runtime_error&) {
+            // The service, MtkIms interface, SIM and operator may appear
+            // independently. Only these read-only checks may be retried.
+            changes.Wait();
+            continue;
         }
-        if (peer_ && attempted == std::tie(owner_, modem_, sim_)) {
-            // This modem already answered the USIM probe. A successful
-            // packet request alone does not establish LTE registration.
+        if (attempted == std::tie(owner_, modem_, sim_)) {
             if (!attach) return;
-        } else if (peer_) {
-            try {
-                mm::Check(probeCard_());
-                bool stillDetached = false;
-                Idle(&stillDetached);
-                mm::Check(Owner() == owner_ && !stopping_());
-                if (!stillDetached) return;
-                mm::Check(attach && changes.CardReady());
-                attempted = std::tie(owner_, modem_, sim_);
-                Attach();
-                // ModemManager may have published LTE during the call.
-                continue;
-            } catch (const mm::CardPeerMissing& missing) {
-                // listen() has no inotify event after bind and chmod.
-                // Retry only that pre-send race, then await a real change.
-                if (missing.notListening && refused < 3) {
-                    changes.Wait(200u << refused++);
-                    continue;
-                }
-            }
+            changes.Wait();
+            continue;
         }
-        refused = 0;
-        changes.Wait();
+        ProbeSim();
+        bool stillDetached = false;
+        Idle(&stillDetached);
+        mm::Check(Owner() == owner_ && !stopping_());
+        if (!stillDetached) return;
+        mm::Check(attach);
+        attempted = std::tie(owner_, modem_, sim_);
+        Attach();
+        // ModemManager may have published LTE during the call.
     }
 }
 
@@ -287,14 +252,14 @@ Handoff Bearer::CurrentHandoff() const {
     // and its handoff participate in the running session's health.
     mm::Check(Bearers().contains(path_));
     auto props = Properties(path_, mm::Session);
-    auto data = ParseHandoff(ReadHandoff(files_.handoff), props, network_.roaming);
-    mm::Check(!stopping_() && Owner() == owner_);
+    auto data = ParseHandoff(Snapshot(), path_, props, network_.roaming);
+    mm::Check(CardCurrent());
     return data;
 }
 
 void Bearer::Activate() {
     auto connect = [&] {
-        if (peer_ || transport_) Idle();
+        Idle();
         mm::Check(!stopping_() && Owner() == owner_);
         Call(path_.c_str(), mm::Session, "Connect", nullptr, "()", 190);
         mm::Check(!stopping_() && Owner() == owner_);
@@ -324,16 +289,19 @@ void Bearer::Activate() {
 }
 
 bool Bearer::CardCurrent() const {
-    if (!peer_ || path_.empty()) return false;
-    try {
-        return !stopping_() && Owner() == owner_ &&
-               UnlockedSim(Properties(modem_, mm::Modem)) == sim_ &&
-               !stopping_() && Owner() == owner_;
-    } catch (const std::runtime_error&) { return false; }
+    return !path_.empty() && !stopping_() && SimCurrent() && !stopping_();
+}
+
+std::optional<aka::AkaResult> Bearer::Authenticate(std::span<const std::uint8_t> challenge,
+                                                  std::span<const std::uint8_t> token) const {
+    if (path_.empty() || stopping_()) return std::nullopt;
+    auto result = Card::Authenticate(challenge, token);
+    if (stopping_()) return std::nullopt;
+    return result;
 }
 
 mm::Subscriber Bearer::Subscriber() const {
-    mm::Check(peer_ && !path_.empty());
+    mm::Check(!sim_.empty() && !path_.empty());
     auto modem = Registered(true);
     auto sim = Properties(sim_, mm::Sim);
     mm::Subscriber info{mm::Text(sim, "Imsi"), mm::Text(sim, "OperatorIdentifier"), {}};
@@ -349,15 +317,15 @@ void Bearer::Connect(bool gen, bool transportOnly, int waitFd, bool autoAttach) 
     mm::Check(!bus_ && !stopping_() && (!autoAttach || waitFd >= 0));
     autoAttach_ = autoAttach;
     OpenBus(files_.connection);
-    auto card = [&] { Idle(); mm::Check(probeCard_()); Idle(); };
+    auto card = [&] { Idle(); ProbeSim(); Idle(); };
     if (waitFd >= 0) {
         mm::Check(!gen && !transportOnly);
         Discover(waitFd);
     } else {
         SelectModem();
+        auto modem = Idle();
+        sim_ = UnlockedSim(modem);
         if (gen || transportOnly) {
-            auto modem = Idle();
-            sim_ = UnlockedSim(modem);
             CheckSubscription(modem);
             transport_.emplace(files_.md1);
             management::Prepare(*transport_, stopping_, card);
@@ -421,8 +389,11 @@ mm::Release Bearer::Release(bool rediscover) noexcept {
         // A vanished unique owner cannot release its path. Never try
         // the replacement, even if it exports the same object number.
         try {
-            if (g_dbus_connection_is_closed(bus_.get()) || !HasOwner(owner_.c_str()) ||
-                !Bearers().contains(path_)) {
+            if (g_dbus_connection_is_closed(bus_.get()) || !HasOwner(owner_.c_str())) {
+                path_.clear();
+                return mm::Release::Vanished;
+            }
+            if (!Bearers().contains(path_)) {
                 path_.clear();
                 return HandoffGone() ? mm::Release::Vanished : mm::Release::Incomplete;
             }

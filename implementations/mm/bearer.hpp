@@ -70,7 +70,7 @@ protected:
     static int State(const Value& modem);
     using Paths = std::set<std::string>;
     Paths Bearers() const;
-    void SelectModem();
+    void SelectModem(bool requireNetwork = true);
     static std::string UnlockedSim(const Value& props);
 };
 

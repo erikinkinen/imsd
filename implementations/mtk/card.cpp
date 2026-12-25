@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-#include <errno.h>
+#include <gio/gio.h>
 #include <string.h>
-#include <sys/socket.h>
-#include <sys/time.h>
-#include <sys/un.h>
 #include <unistd.h>
 
 import std;
@@ -15,74 +12,69 @@ import Imsd;
 
 namespace imsd::mtk_soc {
 
-std::optional<std::vector<std::uint8_t>> Card::Exchange(std::span<const std::uint8_t> request,
-                                                        unsigned expected, Retry* retry) const {
-    if (retry) *retry = Retry::Never;
-    sockaddr_un address{};
-    address.sun_family = AF_UNIX;
-    constexpr auto& path = Platform::CardSocket;
-    static_assert(sizeof(path) <= sizeof(address.sun_path));
-    std::memcpy(address.sun_path, path, sizeof(path));
-    int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
-    if (fd < 0) return std::nullopt;
-    struct Guard {
-        int fd;
-        ~Guard() { close(fd); }
-    } guard{fd};
-    timeval timeout{20, 0};
-    ucred peer{};
-    socklen_t len = sizeof(peer);
-    if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) ||
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout))) return std::nullopt;
-    if (connect_(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address))) {
-        if (retry && errno == ECONNREFUSED) *retry = Retry::Listener;
-        if (retry && (errno == ENOENT || errno == ENOTDIR)) *retry = Retry::OnChange;
-        return std::nullopt;
-    }
-    if (getsockopt_(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) ||
-        len != sizeof(peer) || peer.uid != 0) return std::nullopt;
-    // A stale listener can survive a bus name change. Once a send
-    // is attempted, even an ambiguous error is final for this probe.
-    if (expected && (peer.pid <= 0 || static_cast<unsigned>(peer.pid) != expected)) {
-        if (retry) *retry = Retry::OnChange;
-        return std::nullopt;
-    }
-    if (send(fd, request.data(), request.size(), MSG_NOSIGNAL) != static_cast<ssize_t>(request.size()))
-        return std::nullopt;
-
-    std::array<std::uint8_t, 259> reply{};
-    auto n = recv(fd, reply.data(), reply.size(), MSG_TRUNC);
-    if (n < 1 || n > static_cast<ssize_t>(reply.size()) || reply[0]) {
-        explicit_bzero(reply.data(), reply.size());
-        return std::nullopt;
-    }
-    std::vector<std::uint8_t> result(reply.begin() + 1, reply.begin() + n);
-    explicit_bzero(reply.data(), reply.size());
-    return result;
+void Card::CheckPlatform(const mm::Value& modem) {
+    auto plugin = mm::Text(modem, "Plugin");
+    auto drivers = mm::Field(modem, "Drivers", "as");
+    GVariantIter iter;
+    g_variant_iter_init(&iter, drivers.get());
+    const char* driver;
+    while (g_variant_iter_next(&iter, "&s", &driver))
+        if (Supports(plugin, driver)) return;
+    throw std::runtime_error("unsupported MediaTek SoC modem");
 }
 
-bool Card::Probe(unsigned expected, Retry* retry) const {
-    constexpr std::array<std::uint8_t, 1> request{1};
-    auto reply = Exchange(request, expected, retry);
-    return reply && reply->empty();
+bool Card::SimCurrent() const {
+    try {
+        if (sim_.empty() || Owner() != owner_ || Credential("GetConnectionUnixUser") != geteuid())
+            return false;
+        auto modem = Properties(modem_, mm::Modem);
+        CheckPlatform(modem);
+        return UnlockedSim(modem) == sim_ && Owner() == owner_;
+    } catch (const std::runtime_error&) { return false; }
 }
 
-std::optional<imsd::aka::AkaResult> Card::Authenticate(std::span<const std::uint8_t> challenge,
-                                                       std::span<const std::uint8_t> token,
-                                                       unsigned expected) const {
-    if (challenge.size() != 16 || token.size() != 16) return std::nullopt;
-    std::array<std::uint8_t, 33> request{2};
-    std::copy(challenge.begin(), challenge.end(), request.begin() + 1);
-    std::copy(token.begin(), token.end(), request.begin() + 17);
-    auto reply = Exchange(request, expected);
-    explicit_bzero(request.data(), request.size());
-    if (!reply) return std::nullopt;
-    auto answer = imsd::aka::ParseApduAnswer(*reply);
-    explicit_bzero(reply->data(), reply->size());
-    if (!answer) return std::nullopt;
-    auto result = imsd::aka::ParseAkaResponse(*answer);
-    explicit_bzero(answer->data.data(), answer->data.size());
-    return result;
+void Card::ProbeSim() const {
+    mm::Check(SimCurrent());
+    Call(modem_.c_str(), MtkIms, "ProbeSim", g_variant_new("(o)", sim_.c_str()), "()", 20);
+    mm::Check(SimCurrent());
+}
+
+bool Card::Probe(GDBusConnection* connection) {
+    sim_.clear();
+    try {
+        OpenBus(connection);
+        SelectModem(false);
+        sim_ = UnlockedSim(Properties(modem_, mm::Modem));
+        ProbeSim();
+        return true;
+    } catch (const std::runtime_error&) {
+        sim_.clear();
+        return false;
+    }
+}
+
+std::optional<aka::AkaResult> Card::Authenticate(std::span<const std::uint8_t> challenge,
+                                                std::span<const std::uint8_t> token) const {
+    if (challenge.size() != 16 || token.size() != 16 || !SimCurrent()) return std::nullopt;
+    auto bytes = [](std::span<const std::uint8_t> value) {
+        return g_variant_new_fixed_array(G_VARIANT_TYPE_BYTE, value.data(), value.size(), 1);
+    };
+    try {
+        // A timeout may follow a completed APDU. Never replay a challenge.
+        auto reply = Call(modem_.c_str(), MtkIms, "Authenticate",
+                          g_variant_new("(o@ay@ay)", sim_.c_str(), bytes(challenge), bytes(token)),
+                          "(ay)", 20);
+        if (!SimCurrent()) return std::nullopt;
+        gsize size{};
+        auto data = static_cast<const std::uint8_t*>(g_variant_get_fixed_array(reply.get(), &size, 1));
+        if (size < 2 || size > 258 || data[size - 2] != 0x90 || data[size - 1] != 0)
+            return std::nullopt;
+        auto answer = aka::ParseApduAnswer({data, size});
+        if (!answer) return std::nullopt;
+        auto result = aka::ParseAkaResponse(*answer);
+        explicit_bzero(answer->data.data(), answer->data.size());
+        return result;
+    } catch (const std::runtime_error&) { return std::nullopt; }
 }
 
 } // namespace imsd::mtk_soc

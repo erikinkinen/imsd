@@ -8,8 +8,7 @@
 
 namespace imsd::mtk_soc {
 
-// The network supplies the IPv6 prefix and proxies on this one PDN. Neither
-// an old /run/imsd.env nor a previously configured route describes it.
+// Keep the IMS network configuration tied to this single PDN.
 class Session final : public imsd::Backend, public ManagedBearer {
 public:
     explicit Session(std::function<bool()> stopping);
@@ -22,7 +21,6 @@ public:
     const std::vector<std::string>& Servers() const override { return bearer_.servers; }
     const std::string& ModemPath() const override { return bearer_.ModemPath(); }
     const std::string& ManagerOwner() const override { return bearer_.ManagerOwner(); }
-    bool Pinned() const { return bearer_.CardPeer() != 0; }
     bool CardCurrent() const { return bearer_.CardCurrent(); }
 
     std::string Interface() const override { return Device; }

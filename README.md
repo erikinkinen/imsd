@@ -36,9 +36,11 @@ The `mtk-soc` backend supports the MT6293 (Gen93) through the
 `mt6763-md1` kernel driver and ModemManager's `mtk-soc` plugin.
 It also accepts the earlier `mtk` plugin with that same driver.
 The modem's manufacturer and model strings play no role in this check.
-Both versions require `ccmni-ims0`, the USIM socket and the private bearer
-handoff described in AGENTS.md §7.7. Stock ModemManager alone lacks these
-extensions. The daemon owns the bearer, IPv6 configuration, P-CSCF routes
+Both versions require `ccmni-ims0` and the privileged
+`org.freedesktop.ModemManager1.Modem.MtkIms` D-Bus interface. The plugin
+probes the selected SIM, authenticates the network challenge and supplies
+the connected bearer's IPv6 address and P-CSCF list. Stock ModemManager
+lacks that interface. The daemon owns the bearer, IPv6 configuration, P-CSCF routes
 and per-call RTP routing. The `net.catcrafts.IMS1` API remains available.
 This backend is experimental. End-to-end VoLTE calls still need verification.
 
@@ -62,20 +64,20 @@ and leaves this transport unused.
 
 For a modem that appears after service startup, run `imsd --wait-ready`
 with `IMSD_BACKEND=mtk-soc`. The process waits for ModemManager, an unlocked SIM,
-a registered LTE modem, the operator and the private card socket.
-It starts the normal connection automatically when eligible.
-If the socket is bound but not yet listening, imsd retries the local
-connection after 200, 400 and 800 ms, then waits for another event.
-A refused USIM probe or bearer request ends the attempt. The session
-keeps the original ModemManager owner, modem, unlocked SIM and card peer.
+a registered LTE modem, the operator and the MtkIms interface.
+It rechecks readiness on D-Bus events and starts the normal connection
+automatically when eligible. A refused or unanswered USIM probe or
+bearer request ends the attempt. The session keeps the original
+ModemManager owner, modem and unlocked SIM.
 A lock or SIM replacement during creation prevents connection. Later
 changes fail the session health check. The original one-shot startup
 and diagnostic options are unchanged.
 
 An interrupted registration under `--wait-ready` can request another
 discovery pass with exit status 75. This requires an active registration
-without a pending network hold, successful local cleanup and removal of
-the original handoff. If radio power-off removes the modem while the
+without a pending network hold and successful local cleanup. When the
+original modem remains available, its IMS snapshot must be empty.
+If radio power-off removes the modem while the
 manager is running, imsd checks the original manager for the modem and
 the separately exported bearer. Both paths must be gone for this
 recovery case. After loss of the manager or bus, the next pass must

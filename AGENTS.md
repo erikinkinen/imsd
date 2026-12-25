@@ -34,8 +34,8 @@ installs its security
 associations with `ip xfrm`, and plays and records audio through libpipewire.
 In practice that means a Qualcomm modem on a
 mainline kernel with working WWAN/ModemManager integration, kernel ESP, and
-PipeWire. The MediaTek backend instead uses a ModemManager bearer,
-a private card socket and the selected platform's management interface.
+PipeWire. The MediaTek backend uses a ModemManager bearer, the modem's
+privileged MtkIms interface and the selected platform's management interface.
 See the README for backend selection and tested configurations.
 
 ## 2. Repository layout
@@ -58,9 +58,9 @@ See the README for backend selection and tested configurations.
 | `implementations/network/` | IPv6 link management, media routes and XFRM installation. |
 | `implementations/mtk/` | MediaTek backend, bearer policy and USIM transport. |
 | `implementations/mtk/gen93.cpp` | Optional Gen93 management transport, independent of GLib. |
-| `implementations/mtk/mt6293.hpp` | The MT6293 driver match, private endpoints and verified CCMNI layout. |
+| `implementations/mtk/mt6293.hpp` | The MT6293 driver match, control path and verified CCMNI layout. |
 | `implementations/mm/ims-provider.cpp` | Optional ModemManager voice provider. The daemon and the isolated bus test implement the same `VoiceControl` interface. |
-| `tests/MtkSoc/` | Offline tests of the USIM socket, GDBus bearer, Gen93 controls, IPv6 setup and rollback, RTP policy and IPsec pipe. |
+| `tests/MtkSoc/` | Offline tests of GDBus USIM and bearer operations, Gen93 controls, IPv6 setup and rollback, RTP policy and IPsec pipe. |
 | `implementations/backend.hpp` | Daemon interface for subscriber identity, authentication, SMS settings and media setup. Keep shell commands and GDBus outside the pure core. |
 | `implementations/qcom/` | QMI card access, link defaults, media arguments and the standalone P-CSCF reader. |
 | `implementations/mm/subscriber.cpp` | Read the primary subscription with mmcli when the backend has no selected object. |
@@ -1481,7 +1481,7 @@ Build each `tests/MtkSoc/test-*.cpp` with assertions enabled and
 `-Iimplementations` using the daemon compiler and standard library.
 Link the tests with the compiled daemon objects under `mm/`, `mtk/` and
 `network/`, the process helper, `imsd-core` and `gio-2.0`.
-The card test imports Imsd. The bearer and xfrm tests use `gio-2.0`.
+The card and bearer tests import Imsd. These tests and the xfrm test use `gio-2.0`.
 Run the xfrm test through `sh tests/MtkSoc/test-pipe /path/to/test-xfrm`
 to substitute a private pipe reader for iproute2. Run the other four
 directly. The tests use synthetic messages, isolated socket pairs and
@@ -1497,9 +1497,10 @@ discovery cases. It sets `IMSD_TEST_DISCOVERY=1` on an isolated session
 bus listening at `unix:path=/proc/self/cwd/bus` in a private test
 directory. Both the mock manager and the client open
 that socket directly. The tests cover owner replacement, interface
-arrival, operator, SIM, registration, call and bearer changes, a late
-runtime directory, queued file events, delayed listen, card permissions,
-peer identity, rejection and SIGTERM. Run the default bearer tests separately.
+arrival, operator, SIM, registration, call and bearer changes, late MtkIms
+export, probe rejection and SIGTERM. Run the default bearer tests separately.
+The card test checks owner credentials, SIM changes, the challenge and
+response signatures, malformed APDUs and failure without retries.
 The same private bus tests cover opt-in packet attachment, missing or
 unsupported SIMs, rejected requests, LTE mode selection, property bursts
 and changes of owner or SIM while a request is outstanding.
@@ -2435,6 +2436,19 @@ The empty Voice.Calls check applies during setup and explicit idle
 verification. An IMS call appearing in ModemManager after activation
 leaves the bearer connected.
 
+The privileged `org.freedesktop.ModemManager1.Modem.MtkIms` interface is
+on the selected modem path. Use the same unique owner for every request.
+`ProbeSim(o)` selects and checks the unlocked SIM. `Authenticate(oayay)`
+takes that SIM path and the 16-byte RAND and AUTN arrays. Its single byte
+array reply contains the complete APDU response including status 90 00.
+Never trace these messages or replay an ambiguous operation. The daemon
+disables GDBus tracing before it opens the bus. `GetBearer()` returns
+`(ossas)` with bearer path, interface, local IPv6 address and P-CSCF
+addresses in network order. The idle response has path `/`, two empty
+strings and an empty array. Reject any other snapshot before activation.
+After Connect, require the exact bearer path, matching interface and
+address, and one or two distinct valid proxies.
+
 Before probing and again before and after CreateBearer, read the
 pinned modem's ListBearers and inspect the other paths. Allow up to
 16 data objects, with at most one connected. A registered modem
@@ -2450,7 +2464,7 @@ Reject duplicate paths, unknown roles and any other IMS object. Discovery also w
 bearer property changes so a transient data state can clear on its own.
 
 CreateBearer must return a fresh path with the requested IMS profile.
-The running session checks that path and the private handoff. Changes
+The running session checks that path and the MtkIms snapshot. Changes
 to the independently managed Internet or MMS connection do not force IMS
 re-registration. During rollback or shutdown, verify the IMS profile
 again before Disconnect and DeleteBearer, then check that the path is
@@ -2461,10 +2475,11 @@ active session loses the monitored bearer or link, the pinned manager
 or the bus. A provider export conflict alone is insufficient. Check
 registration and network holds after the engine thread joins. Explicit
 termination, refused activation and failed cleanup never request a pass.
-If the old unique owner has gone, the bus is closed or the bearer has
-already disappeared, verify that the handoff is absent. This cannot prove
-the remote context is gone. The next discovery must reject stale IMS
-objects just as on first start. Never direct teardown to a new owner.
+If the bearer has disappeared but the modem remains, require an empty
+snapshot from its owner. After loss of the bus, owner or modem there is
+no surviving endpoint to query. The next discovery must reject stale IMS
+objects and snapshots just as on first start. Never direct teardown to
+a new owner.
 
 With `--wait-ready`, the daemon holds the runtime lock while waiting.
 With `MT6293_AUTO_ATTACH=1`, a registered, detached modem with no
@@ -2476,19 +2491,16 @@ the idle state. Duplicate notifications for that candidate cause no
 further packet requests, including after an ambiguous reply. The
 bearer requires attached LTE through creation and health checks.
 Packet attachment is shared. Never detach other users during cleanup.
-It watches the manager name, modem interfaces, selected property changes
-and the card directory. A short one-shot timer coalesces notifications.
+It watches the manager name, modem interfaces and selected property changes.
+A short one-shot timer coalesces notifications.
 Discovery repeats read-only checks if readiness changes before the probe.
-The card probe checks the PID of the pinned ModemManager owner as well as
-root credentials. A stale listener receives no request. A bound socket
-can start listening without another file event. Only ECONNREFUSED before
-the probe send gets three timed retries at 200, 400 and 800 ms, after
-which discovery again requires an event. A send attempt ends discovery.
+The probe checks the root credentials of the pinned ModemManager owner.
+Any failure after issuing the probe ends the attempt.
 The modem must still be idle with the same unlocked SIM after the probe.
 Bearer creation, activation and health checks require the pinned SIM path
 and unlocked state. Bring-up reads the subscriber and equipment properties
 from the pinned bus owner and paths without repeating the probe. The card
-exchange verifies the recorded Unix peer PID and checks the owner and SIM
+exchange checks the owner, credentials, platform and SIM
 before and after authentication. Location and packet-service queries use
 the same modem path and discard replies when the owner or SIM changed.
 The usual session teardown applies.
@@ -2553,8 +2565,6 @@ packet with single spaces between fields and no line ending or NUL.
 | `/run/imsd/rtp-policy` | local firewall service | Optional root-only socket for per-call RTP approval and counters (§7.6). |
 | `/run/imsd/activate` | imsd | Optional Gen93 activation socket. Only the pinned ModemManager process may request this bearer. |
 | `/run/imsd/registration`, `/run/imsd/holds` | imsd | Fixed registration milestones and SIP response codes, and the MT6293 recovery schedule. |
-| `/run/mt6293-ims/card` | MediaTek SoC plugin | Root-only sequenced packet socket for USIM selection and authentication. |
-| `/run/mt6293-ims/imsd.env` | MediaTek SoC plugin | Private handoff containing the interface, IPv6 address and discovered P-CSCF list. Parsed as data and checked against ModemManager. |
 | `/run/imsd.env` | `ims-pdn-up.sh` | `DEV=`, `LOCAL=` of the connected PDN, `MM_MODEM_PATH=` for the optional provider, `PCSCF_DISCOVERED=` the IPv6 addresses of the PCO's P-CSCF list in the modem's order, at most eight (IPv4 entries and names are dropped; empty when the PCO gave no IPv6 P-CSCF, when discovery did not run or failed, or when `PCSCF=` is set), `PCSCF_DISCOVERY=found|none|failed|skipped` (how the list came to be: the PCO's answer, the reader's failure, or discovery not run); or `IMSD_IDLE=no-sim` / `no-ims-pdn` alone when the bring-up found nothing to do (§7.3; the daemon decides the dead end after the PDN is up itself) |
 | `/run/imsd.holds` (`HOLDS_FILE`) | imsd, `imsd-handover.sh` | the network's holds, the schedule's place and the reducer's refusal count (§7.4) |
 | `/run/imsd.handover` | `imsd.post-upgrade` | the InvocationID of the daemon an upgrade replaces, written when no holds file exists (§7.5); consumed by `imsd-handover.sh` |
@@ -2591,7 +2601,7 @@ Failures report `MT6293 IMS session failed`, `IMS bearer or link lost`,
 `IMS engine stopped with an error`, `cannot establish IMS media route`,
 `IMS media or IPsec cleanup incomplete` or `IMS bearer cleanup incomplete`.
 `original MT6293 IMS bearer unreachable` means the pinned path could no
-longer be addressed and its handoff was gone. `MT6293 IMS rediscovery
+longer be addressed. `MT6293 IMS rediscovery
 requested` identifies exit 75 for service managers configured to retry it.
 The private registration file in §7.7 records the SIP milestones.
 With media policy enabled, look for `INVITE response <code>` (the current

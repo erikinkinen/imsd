@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 import std;
+import Imsd;
 
 #include "mtk/bearer.hpp"
 #include "mtk/link.hpp"
@@ -44,7 +45,25 @@ struct Temp {
     }
 };
 
-const std::string Info = "DEV=ccmni-ims0\nLOCAL=fe80::4\nPCSCF_DISCOVERED=2001:db8::2,2001:db8::3\nPCSCF_DISCOVERY=found\n";
+constexpr char Path[] = "/org/freedesktop/ModemManager1/Bearer/7";
+
+GVariant* Info(const char* local = "fe80::4", const char* device = "ccmni-ims0",
+               const char* path = Path, std::initializer_list<const char*> servers = {"2001:db8::2", "2001:db8::3"}) {
+    GVariantBuilder list;
+    g_variant_builder_init(&list, G_VARIANT_TYPE("as"));
+    for (auto server : servers) g_variant_builder_add(&list, "s", server);
+    return g_variant_new("(ossas)", path, device, local, &list);
+}
+
+std::string ReadMarker(const std::string& path) {
+    struct stat st{};
+    Check(lstat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == geteuid() &&
+          (st.st_mode & 07777) == 0600, "private marker");
+    std::ifstream file(path);
+    std::string value;
+    std::getline(file, value);
+    return value;
+}
 
 std::string Set(std::string s, std::string_view from, std::string_view to) {
     return s.replace(s.find(from), from.size(), to);
@@ -93,27 +112,30 @@ GVariant* DataProperties(Data data) {
 }
 
 void HandoffTests() {
-    auto parse = [](const std::string& s, GVariant* props) {
-        return ParseHandoff(s, mm::Value(g_variant_ref_sink(props), g_variant_unref), false);
+    auto parse = [](GVariant* data, GVariant* props) {
+        return ParseHandoff(mm::Value(g_variant_ref_sink(data), g_variant_unref), Path,
+                            mm::Value(g_variant_ref_sink(props), g_variant_unref), false);
     };
-    Check(parse(Info, BearerProperties(true)).servers.size() == 2, "two discovery addresses");
-    for (auto [from, to] : std::vector<std::pair<std::string, std::string>>{
-             {"::2", "::3"}, {"::3", "::2"}, {"::3", "::3,"}, {"::3", "::3,2001:db8::4"},
-             {"2001:db8::3", "fe80::4"}, {"LOCAL", "FAKE"}, {"::4", "::6"},
-             {"ccmni-ims0", "ccmni0"}, {"found", "none"}, {"::2", "::2%eth0"},
-             {"::3", "::3\nX=value"}, {"::3", "::3\nPCSCF_DISCOVERY=found"}})
-        Refused([&] { parse(Set(Info, from, to), BearerProperties(true)); });
-    Refused([&] { parse(Info, BearerProperties(false)); });
-    Refused([&] { parse(Info, BearerProperties(true, "fe80::4", 3, 64, true)); });
-    Refused([&] { parse(Info, BearerProperties(true, "fe80::4", 2)); });
-    Refused([&] { parse(Info, BearerProperties(true, "fe80::4", 3, 128)); });
+    Check(parse(Info(), BearerProperties(true)).servers ==
+          std::vector<std::string>{"2001:db8::2", "2001:db8::3"}, "ordered discovery addresses");
+    for (auto list : std::initializer_list<std::initializer_list<const char*>>{
+             {}, {"2001:db8::2", "2001:db8::2"}, {"2001:db8::2", "2001:db8::3", "2001:db8::4"},
+             {"fe80::4"}, {"2001:db8::2%eth0"}, {"2001:db8::3\nX=value"}, {""}})
+        Refused([&] { parse(Info("fe80::4", Device, Path, list), BearerProperties(true)); });
+    Refused([&] { parse(g_variant_new("()"), BearerProperties(true)); });
+    Refused([&] { parse(Info("fe80::4", Device, "/foreign"), BearerProperties(true)); });
+    Refused([&] { parse(Info("fe80::4", "ccmni0"), BearerProperties(true)); });
+    Refused([&] { parse(Info("fe80::6"), BearerProperties(true)); });
+    Refused([&] { parse(Info(), BearerProperties(false)); });
+    Refused([&] { parse(Info(), BearerProperties(true, "fe80::4", 3, 64, true)); });
+    Refused([&] { parse(Info(), BearerProperties(true, "fe80::4", 2)); });
+    Refused([&] { parse(Info(), BearerProperties(true, "fe80::4", 3, 128)); });
     for (auto address : {"fe80::", "fe80:1234::4", "::4", "fe80::4%1", "2001:db8::4"})
-        Refused([&] { parse(Set(Info, "fe80::4", address), BearerProperties(true, address)); });
-    auto global = Set(Info, "fe80::4", "2001:db8::4");
-    Check(parse(global, BearerProperties(true, "2001:db8::4", 2, 128)).local == "2001:db8::4", "static PDN");
-    Refused([&] { parse(global, BearerProperties(true, "2001:db8::4", 2, 64)); });
-    Refused([&] { parse(Set(global, "::4", "::2"), BearerProperties(true, "2001:db8::2", 2, 128)); });
-    Refused([&] { parse(Info + std::string(512, 'x'), BearerProperties(true)); });
+        Refused([&] { parse(Info(address), BearerProperties(true, address)); });
+    Check(parse(Info("2001:db8::4"), BearerProperties(true, "2001:db8::4", 2, 128)).local ==
+          "2001:db8::4", "static PDN");
+    Refused([&] { parse(Info("2001:db8::4"), BearerProperties(true, "2001:db8::4", 2, 64)); });
+    Refused([&] { parse(Info("2001:db8::2"), BearerProperties(true, "2001:db8::2", 2, 128)); });
 }
 
 constexpr char Ready[] =
@@ -133,7 +155,6 @@ Connection EndPoint(int fd) {
     return result;
 }
 
-constexpr char Path[] = "/org/freedesktop/ModemManager1/Bearer/7";
 constexpr char Internet[] = "/org/freedesktop/ModemManager1/Bearer/3";
 constexpr char Other[] = "/org/freedesktop/ModemManager1/Bearer/8";
 constexpr char Modem[] = "/org/freedesktop/ModemManager1/Modem/1";
@@ -157,6 +178,8 @@ struct Mock {
     Connection client{nullptr, g_object_unref}, server{nullptr, g_object_unref};
     guint filter{};
     std::atomic<bool> created{}, connected{}, bad{};
+    std::atomic<bool> published{}, changed{}, unavailable{}, releaseOnProbe{};
+    std::function<bool()> onProbe;
     std::atomic<unsigned> create{}, start{}, stop{}, remove{};
     std::atomic<bool> ownerChanged{}, foreign{}, active{}, emergency{}, nonLte{};
     std::atomic<unsigned> allowed{14}, packet{2}, attach{};
@@ -170,7 +193,7 @@ struct Mock {
     std::atomic<bool> missing{}, noSim{}, locked{}, occupied{}, wrongDriver{};
     std::atomic<bool> failInventory{}, failAccess{}, removeAfterList{}, failIntrospection{};
     std::atomic<bool> swapped{}, swapOnCreate{}, lockOnCreate{}, swapOnRead{};
-    std::atomic<unsigned> simReads{}, primarySlot{};
+    std::atomic<unsigned> simReads{}, primarySlot{}, challenges{};
     std::atomic<bool> wrongSlot{}, noSlots{}, autoGen93{};
     std::atomic<Data> data{Data::Missing}, other{Data::Missing};
     std::atomic<bool> duplicate{}, alias{}, replace{}, leak{}, race{}, inconsistent{};
@@ -193,7 +216,7 @@ struct Mock {
         g_dbus_connection_close_sync(client.get(), nullptr, nullptr);
     }
     imsd::mtk_soc::Runtime Runtime() const {
-        return {files.dir, files.Path("imsd.env"), files.dir, client.get()};
+        return {files.dir, files.dir, client.get()};
     }
 
     static GDBusMessage* Dispatch(GDBusConnection* bus, GDBusMessage* message, gboolean incoming, gpointer user) {
@@ -219,6 +242,13 @@ struct Mock {
         return nullptr;
     }
 
+    void DropName() {
+        // Queue the transfer before replying, without blocking the filter thread.
+        g_dbus_connection_call(server.get(), "org.freedesktop.DBus", "/org/freedesktop/DBus",
+            "org.freedesktop.DBus", "ReleaseName", g_variant_new("(s)", mm::Service),
+            nullptr, G_DBUS_CALL_FLAGS_NO_AUTO_START, 1000, nullptr, nullptr, nullptr);
+    }
+
     GVariant* Reply(GDBusMessage* msg) {
         std::string_view method = g_dbus_message_get_member(msg);
         std::string_view path = g_dbus_message_get_path(msg);
@@ -240,6 +270,31 @@ struct Mock {
             return g_variant_new("(s)", "<node><interface name='org.freedesktop.ModemManager1.Bearer'/></node>");
         }
         if (failAccess && (path == Modem || path == Path)) return nullptr;
+        if (method == "GetBearer" || method == "ProbeSim" || method == "Authenticate") {
+            Check(path == Modem && std::string_view(g_dbus_message_get_interface(msg)) == MtkIms,
+                  "wrong private interface");
+            if (method == "GetBearer") {
+                Check(!args, "snapshot arguments");
+                if (unavailable) return nullptr;
+                if (!published) return Info("", "", "/", {});
+                if (malformed) return Info("fe80::4", Device, Other);
+                if (changed) return Info("fe80::4", Device, Path, {"2001:db8::2", "2001:db8::5"});
+                return Info();
+            }
+            auto auth = method == "Authenticate";
+            Check(args && g_variant_is_of_type(args, G_VARIANT_TYPE(auth ? "(oayay)" : "(o)")), "card arguments");
+            const char* sim;
+            g_variant_get_child(args, 0, "&o", &sim);
+            Check(!locked && !noSim && std::string_view(sim) == (swapped ? Replacement : Primary),
+                  "wrong USIM");
+            if (auth) {
+                Check(connected && ++challenges == 1, "repeated or unbound USIM request");
+                return nullptr; // No retry on an ambiguous failure.
+            }
+            if (onProbe && !onProbe()) return nullptr;
+            if (releaseOnProbe) DropName();
+            return g_variant_new("()");
+        }
         if (method == "GetAll") {
             const char* iface;
             g_variant_get(args, "(&s)", &iface);
@@ -298,7 +353,7 @@ struct Mock {
             if (removeAfterList) {
                 created = connected = false;
                 missing = true;
-                std::filesystem::remove(files.Path("imsd.env"));
+                published = false;
             }
             return g_variant_new("(ao)", &list);
         }
@@ -311,13 +366,7 @@ struct Mock {
             if (rejectAttach) return nullptr;
             packet = 2;
             if (swapOnAttach) swapped = true;
-            if (releaseOnAttach) {
-                // Queue the name transfer before the reply on the same connection.
-                // Never wait synchronously for the bus from the GDBus filter thread.
-                g_dbus_connection_call(server.get(), "org.freedesktop.DBus", "/org/freedesktop/DBus",
-                    "org.freedesktop.DBus", "ReleaseName", g_variant_new("(s)", mm::Service),
-                    nullptr, G_DBUS_CALL_FLAGS_NO_AUTO_START, 1000, nullptr, nullptr, nullptr);
-            }
+            if (releaseOnAttach) DropName();
             return g_variant_new("()");
         }
         if (method == "CreateBearer") {
@@ -337,10 +386,10 @@ struct Mock {
         if (method == "Connect") {
             auto marker = files.Path("at-bearer");
             Check(created && path == Path &&
-                  (autoGen93 ? !std::filesystem::exists(marker) : ReadHandoff(marker) == Path), "wrong marker");
+                  (autoGen93 ? !std::filesystem::exists(marker) : ReadMarker(marker) == Path), "wrong marker");
             ++start;
             if (refuse) return nullptr;
-            files.Put("imsd.env", malformed ? "broken" : Info);
+            published = true;
             connected = true;
             ownerChanged = changeOwner.load();
             return g_variant_new("()");
@@ -348,7 +397,7 @@ struct Mock {
         if (start) Check(!std::filesystem::exists(files.Path("at-bearer")), "marker leaked");
         if (method == "Disconnect") {
             Check(connected && path == Path, "disconnect");
-            if (!stale) std::filesystem::remove(files.Path("imsd.env"));
+            if (!stale) published = false;
             connected = false;
             ++stop;
             return g_variant_new("()");
@@ -384,16 +433,6 @@ void Notify(Mock& mock, const char* iface, const char* key, const char* path = M
                                        "PropertiesChanged", changed, nullptr), "property");
 }
 
-void Socket(Mock& mock, int fd, bool ready = true) {
-    auto path = mock.files.Path("card");
-    sockaddr_un addr{};
-    addr.sun_family = AF_UNIX;
-    Check(path.size() < sizeof(addr.sun_path), "socket path");
-    std::memcpy(addr.sun_path, path.c_str(), path.size() + 1);
-    Check(bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0 && (!ready || listen(fd, 1) == 0) &&
-          chmod(path.c_str(), 0600) == 0, "test listener");
-}
-
 std::atomic<bool> stopping{};
 void Terminate(int) {
     stopping = true;
@@ -413,8 +452,6 @@ void AttachmentTests() {
         mm::DiscoveryWake wake;
         Mock mock(true);
         Own(mock, true);
-        link::Fd listener(socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0));
-        Socket(mock, listener.fd);
         mock.nonLte = true;
         mock.packet = kind == "unknown" ? 0u : 1u;
         mock.active = kind == "call";
@@ -425,9 +462,10 @@ void AttachmentTests() {
         mock.occupied = kind == "bearer";
         if (kind == "modes") mock.allowed = 6;
         if (kind == "searching") mock.registration = 2;
-        if (kind == "handoff") mock.files.Put("imsd.env", Info);
+        if (kind == "handoff") mock.published = true;
         unsigned probes{};
-        Bearer bearer(running, [&] { ++probes; return true; }, mock.Runtime());
+        mock.onProbe = [&] { ++probes; return true; };
+        Bearer bearer(running, mock.Runtime());
         std::function<void()> tick = [] { mm::DiscoveryWake::Notify(); };
         guint id = g_timeout_add(150, Tick, &tick);
         bool stopped{};
@@ -444,8 +482,6 @@ void AttachmentTests() {
         mm::DiscoveryWake wake;
         Mock mock(true);
         Own(mock, true);
-        link::Fd listener(socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0));
-        Socket(mock, listener.fd);
         // Change just one property to make the detached candidate eligible.
         if (kind == "lte") mock.packet = 0;
         if (kind == "gsm") {
@@ -454,11 +490,12 @@ void AttachmentTests() {
             mock.allowed = 6;
         }
         unsigned probes{}, step{};
-        Bearer bearer(running, [&] {
+        mock.onProbe = [&] {
             Check(!mock.attach && !mock.created && mock.allowed == 14, "late or ineligible probe");
             ++probes;
             return true;
-        }, mock.Runtime());
+        };
+        Bearer bearer(running, mock.Runtime());
         std::function<void()> tick = [&] {
             Check(probes == mock.attach && !mock.create, "early IMS bearer");
             switch (++step) {
@@ -498,14 +535,13 @@ void AttachmentTests() {
         Mock mock(true), next(true);
         Own(mock, true);
         if (kind == "owner") Own(next, true, true);
-        link::Fd listener(socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0));
-        Socket(mock, listener.fd);
         mock.packet = 1;
         mock.rejectAttach = kind == "reject";
         mock.swapOnAttach = kind == "sim";
         mock.releaseOnAttach = kind == "owner";
         unsigned probes{}, step{};
-        Bearer bearer(running, [&] { ++probes; return kind != "unsupported"; }, mock.Runtime());
+        mock.onProbe = [&] { ++probes; return kind != "unsupported"; };
+        Bearer bearer(running, mock.Runtime());
         std::function<void()> tick = [&] {
             if (++step == 1) {
                 for (int i = 0; i < 10; ++i) Notify(mock, mm::Gpp, "PacketServiceState");
@@ -530,8 +566,6 @@ void PeerDiscovery() {
         mm::DiscoveryWake wake;
         Mock mock(true);
         Own(mock, true);
-        link::Fd listener(socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0));
-        Socket(mock, listener.fd);
         bool idle = kind.starts_with("idle");
         bool detached = kind.starts_with("detached");
         auto role = kind.ends_with("-mms") ? (idle ? Data::IdleMms : Data::Mms) :
@@ -539,11 +573,12 @@ void PeerDiscovery() {
         mock.data = kind == "late" ? Data::Suspended : role;
         if (idle || detached) mock.packet = 1;
         unsigned probes{}, step{};
-        Bearer bearer([] { return false; }, [&] {
+        mock.onProbe = [&] {
             Check(mock.data != Data::Suspended && !detached, "probed with unsafe peer");
             ++probes;
             return true;
-        }, mock.Runtime());
+        };
+        Bearer bearer([] { return false; }, mock.Runtime());
         std::function<void()> tick = [&] {
             Check(!mock.create && !mock.attach && !probes && ++step == 1, "unexpected peer wait");
             if (detached) mm::DiscoveryWake::Notify();
@@ -579,10 +614,8 @@ void ModemRemovalTests() {
                                   "no-introspection", "stop"}) {
         Mock mock(true);
         Own(mock, true);
-        link::Fd listener(socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0));
-        Socket(mock, listener.fd);
         mm::DiscoveryWake wake;
-        Bearer bearer([] { return false; }, [] { return true; }, mock.Runtime());
+        Bearer bearer([] { return false; }, mock.Runtime());
         bearer.Connect(false, false, wake.Get(), true);
         Check(bearer.Healthy(), "established session before radio loss");
         mock.nonLte = true;
@@ -590,13 +623,13 @@ void ModemRemovalTests() {
         if (kind == "after-list") {
             mock.removeAfterList = true;
         } else {
-            mock.missing = kind != "unreadable";
+            mock.missing = kind != "unreadable" && kind != "stale";
             mock.failAccess = kind == "unreadable" || kind == "no-introspection";
             mock.created = kind == "orphan";
             mock.connected = false;
             mock.failInventory = kind == "unknown";
             mock.failIntrospection = kind == "no-introspection";
-            if (kind != "stale") std::filesystem::remove(mock.files.Path("imsd.env"));
+            mock.published = kind == "stale";
         }
         auto result = bearer.Release(kind != "stop");
         if (kind == "removed" || kind == "after-list")
@@ -614,14 +647,12 @@ void RecoveryTests() {
           !mm::MayRecover(true, true, true, false) && !mm::MayRecover(true, true, false, true),
           "one shot, failed registration, hold or explicit stop");
     auto running = [] { return false; };
-    for (std::string_view kind : {"link", "gone", "swap", "owner", "bus", "stale", "leftover", "foreign", "leak"}) {
+    for (std::string_view kind : {"link", "gone", "swap", "owner", "bus", "leftover", "foreign", "leak"}) {
         Mock old(true), next(true);
         Own(old, true);
         old.data = next.data = Data::Active;
-        link::Fd listener(socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0));
-        Socket(old, listener.fd);
         mm::DiscoveryWake wake;
-        Bearer bearer(running, [] { return true; }, old.Runtime());
+        Bearer bearer(running, old.Runtime());
         bearer.Connect(false, false, wake.Get(), true);
         Check(bearer.Healthy() && !bearer.Interrupted(mm::Loss::None) &&
               !bearer.Interrupted(mm::Loss::Bus) && !bearer.Interrupted(mm::Loss::Provider),
@@ -633,7 +664,7 @@ void RecoveryTests() {
             Check(!bearer.Healthy() && bearer.Interrupted(mm::Loss::Monitor), "radio loss");
         } else if (kind == "gone") {
             old.created = old.connected = false;
-            std::filesystem::remove(old.files.Path("imsd.env"));
+            old.published = false;
             Check(!bearer.Healthy(), "disappeared bearer");
             expected = mm::Release::Vanished;
             cleanup = false;
@@ -641,16 +672,15 @@ void RecoveryTests() {
             Own(next, true, true);
             if (kind == "owner") {
                 Check(g_dbus_connection_close_sync(old.server.get(), nullptr, nullptr), "retire owner");
-                std::filesystem::remove(old.files.Path("imsd.env"));
+                old.published = false;
                 expected = mm::Release::Vanished;
                 cleanup = false;
             } else Own(old, false);
             Check(!bearer.Healthy() && bearer.Interrupted(mm::Loss::Provider), "owner replacement");
-        } else if (kind == "bus" || kind == "stale") {
+        } else if (kind == "bus") {
             Check(g_dbus_connection_close_sync(old.client.get(), nullptr, nullptr), "close bus");
-            if (kind == "bus") std::filesystem::remove(old.files.Path("imsd.env"));
             Check(!bearer.Healthy() && bearer.Interrupted(mm::Loss::Bus), "closed bus");
-            expected = kind == "bus" ? mm::Release::Vanished : mm::Release::Incomplete;
+            expected = mm::Release::Vanished;
             cleanup = false;
         } else {
             old.replace = kind == "foreign";
@@ -675,7 +705,6 @@ void DiscoveryTests() {
     auto running = [] { return stopping.load(); };
     {
         Mock old(true), next(true);
-        link::Fd listener(socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0));
         next.noSim = true;
         next.locked = true;
         next.nonLte = true;
@@ -686,13 +715,12 @@ void DiscoveryTests() {
         next.operatorCode = "";
         next.registration = 0;
         old.missing = true;
-        Socket(next, listener.fd);
         unsigned step{}, probes{}, before{};
-        Bearer bearer(running, [&] {
-            Check(bearer.CardPeer() == static_cast<unsigned>(getpid()), "wrong card peer");
+        next.onProbe = [&] {
             ++probes;
             return true;
-        }, next.Runtime());
+        };
+        Bearer bearer(running, next.Runtime());
         std::function<void()> tick = [&] {
             Check(!next.create && !old.create && !probes, "activation before readiness");
             if (step >= 5) {
@@ -747,11 +775,10 @@ void DiscoveryTests() {
     {
         Mock mock(true);
         Own(mock, true);
-        link::Fd listener(socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0));
-        Socket(mock, listener.fd);
         mock.noSim = true;
         unsigned probes{}, step{};
-        Bearer bearer(running, [&] { ++probes; return true; }, mock.Runtime());
+        mock.onProbe = [&] { ++probes; return true; };
+        Bearer bearer(running, mock.Runtime());
         std::function<void()> tick = [&] {
             Check(!mock.create && !probes && ++step == 1 && mock.reads == 1, "SIM idle");
             mock.noSim = false;
@@ -767,11 +794,10 @@ void DiscoveryTests() {
     {
         Mock mock(true);
         Own(mock, true);
-        link::Fd listener(socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0));
-        Socket(mock, listener.fd);
         mock.blockAt = 2;
         unsigned probes{}, step{};
-        Bearer bearer(running, [&] { ++probes; return true; }, mock.Runtime());
+        mock.onProbe = [&] { ++probes; return true; };
+        Bearer bearer(running, mock.Runtime());
         std::function<void()> tick = [&] {
             Check(!mock.create && !probes && ++step == 1 && mock.occupied, "pre-probe race");
             mock.occupied = false;
@@ -787,127 +813,43 @@ void DiscoveryTests() {
     {
         Mock mock(true);
         Own(mock, true);
-        link::Fd listener(socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0));
-        Socket(mock, listener.fd, false);
-        unsigned attempts{};
-        Bearer bearer(running, [&] {
-            link::Fd fd(socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0));
-            sockaddr_un addr{};
-            addr.sun_family = AF_UNIX;
-            auto path = mock.files.Path("card");
-            Check(path.size() < sizeof(addr.sun_path), "test path");
-            std::memcpy(addr.sun_path, path.c_str(), path.size() + 1);
-            ++attempts;
-            if (connect(fd.fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) return true;
-            Check(errno == ECONNREFUSED && attempts == 1 && listen(listener.fd, 1) == 0, "listen race");
-            throw mm::CardPeerMissing{true};
-        }, mock.Runtime());
-        auto before = g_get_monotonic_time();
-        bearer.Connect(false, false, wake.Get());
-        Check(g_get_monotonic_time() - before >= 180000 && attempts == 2 && mock.create == 1 &&
-              bearer.Close() && !mock.bad, "late listen");
-        Own(mock, false);
-        std::puts("PASS bound socket starts listening without another inotify or D-Bus event");
-    }
-    {
-        Mock mock(true);
-        Own(mock, true);
-        link::Fd listener(socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0));
-        Socket(mock, listener.fd);
-        unsigned attempts{};
-        bool ready{};
-        Bearer bearer(running, [&] {
-            ++attempts;
-            if (!ready) throw mm::CardPeerMissing{true};
-            return true;
-        }, mock.Runtime());
-        std::function<void()> tick = [&] {
-            Check(!mock.create && !ready && attempts == 4, "unbounded listener retry");
-            ready = true;
-            Notify(mock, mm::Modem, "State");
-        };
-        guint id = g_timeout_add(2200, Tick, &tick);
-        bearer.Connect(false, false, wake.Get());
-        g_source_remove(id);
-        Check(attempts == 5 && mock.create == 1 && bearer.Close() && !mock.bad, "listener retry budget");
-        Own(mock, false);
-        std::puts("PASS three bounded pre-send retries then idle until a fresh event");
-    }
-    {
-        Mock mock(true);
-        link::Fd listener(socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0));
-        mm::Discovery changes(mock.client.get(), mock.Runtime().handoff, "card", wake.Get());
-        for (int i = 0; i < 180; ++i) mock.files.Put("other-" + std::to_string(i), "test");
-        Socket(mock, listener.fd);
-        changes.Wait();
-        Check(changes.CardReady(), "missed queued socket event");
-        std::puts("PASS multiple inotify reads reach a late socket");
-    }
-    {
-        Mock mock(true);
-        mm::Discovery changes(mock.client.get(), mock.files.Path("nested/imsd.env"), "card", wake.Get());
-        Temp destination;
-        auto moved = destination.Path("moved");
-        std::filesystem::rename(mock.files.dir, moved);
-        Refused([&] { changes.Wait(); });
-        std::filesystem::rename(moved, mock.files.dir);
-        std::puts("PASS lost parent watch fails closed");
-    }
-    {
-        Mock mock(true);
-        Own(mock, true);
+        mock.unavailable = true;
         mock.refuse = true;
-        link::Fd listener(socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0));
         unsigned probes{}, step{};
-        Check(rmdir(mock.files.dir) == 0, "remove initially missing runtime");
-        unsigned attempts{};
-        Bearer bearer(running, [&] {
-            if (++attempts == 1) throw mm::CardPeerMissing{};
-            ++probes;
-            return true;
-        }, mock.Runtime());
+        mock.onProbe = [&] { ++probes; return true; };
+        Bearer bearer(running, mock.Runtime());
         std::function<void()> tick = [&] {
-            Check(!mock.create && !probes, "untrusted endpoint");
-            switch (++step) {
-                case 1: Check(mkdir(mock.files.dir, 0700) == 0, "late directory"); break;
-                case 2: mock.files.Put("card", "regular"); break;
-                case 3:
-                    std::filesystem::remove(mock.files.Path("card"));
-                    Socket(mock, listener.fd);
-                    Check(chmod(mock.files.Path("card").c_str(), 0666) == 0, "public listener");
-                    break;
-                case 4: Check(chmod(mock.files.Path("card").c_str(), 0600) == 0, "private listener"); break;
-                case 5:
-                    Check(attempts == 1, "stale peer polling");
-                    Notify(mock, mm::Modem, "Sim");
-                    break;
-                default: throw std::logic_error("socket discovery stalled");
-            }
+            Check(!mock.create && !probes && ++step == 1 && mock.reads == 1, "late IMS interface");
+            mock.unavailable = false;
+            Check(g_dbus_connection_emit_signal(mock.server.get(), nullptr, mm::Root,
+                "org.freedesktop.DBus.ObjectManager", "InterfacesAdded",
+                g_variant_new_parsed("(%o, {%s: @a{sv} {}})", Modem, MtkIms), nullptr), "IMS added");
         };
         guint id = g_timeout_add(240, Tick, &tick);
         Refused([&] { bearer.Connect(false, false, wake.Get()); });
         g_source_remove(id);
-        Check(step == 5 && attempts == 2 && probes == 1 && mock.create == 1 && mock.start == 1 &&
+        Check(step == 1 && probes == 1 && mock.create == 1 && mock.start == 1 &&
               mock.remove == 1 && !mock.bad, "repeated rejected activation");
         Own(mock, false);
-        std::puts("PASS late runtime, socket type, permissions and stale peer, one rejected activation and cleanup");
+        std::puts("PASS late MtkIms interface, one rejected activation and cleanup");
     }
     {
         Mock mock(true);
         Own(mock, true);
-        link::Fd listener(socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0));
-        Socket(mock, listener.fd);
         unsigned probes{};
-        Bearer denied(running, [&] { ++probes; return false; }, mock.Runtime());
+        mock.onProbe = [&] { ++probes; return false; };
+        Bearer denied(running, mock.Runtime());
         Refused([&] { denied.Connect(false, false, wake.Get()); });
         Check(probes == 1 && !mock.create && !mock.bad, "card rejection repeated");
         probes = 0;
-        Bearer locked(running, [&] { ++probes; mock.locked = true; return true; }, mock.Runtime());
+        mock.onProbe = [&] { ++probes; mock.locked = true; return true; };
+        Bearer locked(running, mock.Runtime());
         Refused([&] { locked.Connect(false, false, wake.Get()); });
         Check(probes == 1 && !mock.create && !mock.bad, "SIM locked across probe");
         mock.locked = false;
         probes = 0;
-        Bearer bearer(running, [&] { ++probes; Own(mock, false); return true; }, mock.Runtime());
+        mock.onProbe = [&] { ++probes; mock.releaseOnProbe = true; return true; };
+        Bearer bearer(running, mock.Runtime());
         Refused([&] { bearer.Connect(false, false, wake.Get()); });
         Check(probes == 1 && !mock.create && !mock.bad, "owner changed across probe");
         std::puts("PASS probe rejection, SIM lock or owner loss prevents creation without another probe");
@@ -915,12 +857,11 @@ void DiscoveryTests() {
     for (bool lock : {false, true}) {
         Mock mock(true);
         Own(mock, true);
-        link::Fd listener(socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0));
-        Socket(mock, listener.fd);
         mock.lockOnCreate = lock;
         mock.swapOnCreate = !lock;
         unsigned probes{};
-        Bearer bearer(running, [&] { ++probes; return true; }, mock.Runtime());
+        mock.onProbe = [&] { ++probes; return true; };
+        Bearer bearer(running, mock.Runtime());
         Refused([&] { bearer.Connect(false, false, wake.Get()); });
         Check(probes == 1 && mock.create == 1 && mock.remove == 1 && !mock.start && !mock.stop &&
               !mock.created && !mock.connected && !mock.simReads && !mock.bad &&
@@ -932,15 +873,17 @@ void DiscoveryTests() {
     {
         Mock mock(true);
         Own(mock, true);
-        link::Fd listener(socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0));
-        Socket(mock, listener.fd);
         unsigned probes{};
-        Bearer bearer(running, [&] { ++probes; return true; }, mock.Runtime());
+        mock.onProbe = [&] { ++probes; return true; };
+        Bearer bearer(running, mock.Runtime());
         bearer.Connect(false, false, wake.Get());
         auto info = bearer.Subscriber();
         Check(info.operatorId == "00101" && info.imsi.size() == 15 && info.equipment == "test" &&
               probes == 1 && mock.simReads == 1 && bearer.CardCurrent() && bearer.Healthy(), "identity");
+        std::array<std::uint8_t, 16> bytes{};
+        Check(!bearer.Authenticate(bytes, bytes) && mock.challenges == 1, "pinned authentication");
         mock.locked = true;
+        Check(!bearer.Authenticate(bytes, bytes) && mock.challenges == 1, "challenge sent to locked SIM");
         Check(!bearer.CardCurrent() && !bearer.Healthy(), "late SIM lock");
         Refused([&] { bearer.Subscriber(); });
         Check(mock.simReads == 1, "read locked SIM");
@@ -951,12 +894,15 @@ void DiscoveryTests() {
         Refused([&] { bearer.Subscriber(); });
         Check(mock.simReads == 2 && probes == 1 && bearer.Close() && mock.stop == 1 &&
               mock.remove == 1 && !mock.bad, "changed SIM cleanup");
+        mock.swapped = false;
+        Check(!bearer.Authenticate(bytes, bytes) && mock.challenges == 1 && !mock.bad, "closed session");
         Own(mock, false);
         std::puts("PASS pinned identity, late SIM lock and replacement during identity read");
     }
     {
         Mock mock(true);
-        Bearer bearer(running, [] { return false; }, mock.Runtime());
+        mock.onProbe = [] { return false; };
+        Bearer bearer(running, mock.Runtime());
         std::jthread closer([&] {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
             g_dbus_connection_close_sync(mock.client.get(), nullptr, nullptr);
@@ -968,7 +914,8 @@ void DiscoveryTests() {
     {
         Mock mock(true);
         auto previous = signal(SIGTERM, Terminate);
-        Bearer bearer(running, [] { return false; }, mock.Runtime());
+        mock.onProbe = [] { return false; };
+        Bearer bearer(running, mock.Runtime());
         std::jthread signaler([] {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
             raise(SIGTERM);
@@ -1122,12 +1069,13 @@ void Subscriptions() {
             mock.wrongSlot = kind == "mismatch";
             mock.locked = kind == "locked";
             unsigned probes = 0;
-            Bearer bearer(running, [&] {
+            mock.onProbe = [&] {
                 ++probes;
                 mock.swapped = kind == "replaced";
                 if (kind == "reselected") mock.primarySlot = 2;
                 return kind != "probe";
-            }, mock.Runtime());
+            };
+            Bearer bearer(running, mock.Runtime());
             auto prepare = [&] { bearer.Connect(false, true); };
             bool ok = kind == "first" || kind == "unknown";
             if (ok) prepare();
@@ -1139,7 +1087,7 @@ void Subscriptions() {
         Mock mock;
         mock.files.Put("ims", Ready + suffix);
         mock.autoGen93 = true;
-        Bearer bearer(running, [] { return true; }, mock.Runtime());
+        Bearer bearer(running, mock.Runtime());
         bearer.Connect(true, false);
         Check(bearer.Healthy(), "missing Gen93 bearer");
         mock.primarySlot = 2;
@@ -1151,7 +1099,7 @@ void Subscriptions() {
     Mock at;
     at.primarySlot = 2;
     at.wrongSlot = true;
-    Bearer bearer(running, [] { return true; }, at.Runtime());
+    Bearer bearer(running, at.Runtime());
     bearer.Connect(false, false);
     Check(bearer.Healthy() && bearer.Close() && !at.bad && at.remove == 1 && at.stop == 1,
           "Gen93 guard affected AT activation");
@@ -1163,7 +1111,7 @@ void Platforms() {
     for (auto plugin : {"mtk-soc", "mtk"}) {
         Mock mock;
         mock.plugin = plugin;
-        Bearer pdn([] { return false; }, [] { return true; }, mock.Runtime());
+        Bearer pdn([] { return false; }, mock.Runtime());
         pdn.Connect(false, false);
         Check(pdn.Healthy(), "verified driver");
         mock.driver = "mtk_t7xx";
@@ -1179,7 +1127,8 @@ void Platforms() {
         if (std::string_view(plugin) == "mtk-soc" || std::string_view(plugin) == "mtk")
             mock.driver = "mtk_t7xx";
         int probes = 0;
-        Bearer pdn([] { return false; }, [&] { ++probes; return true; }, mock.Runtime());
+        mock.onProbe = [&] { ++probes; return true; };
+        Bearer pdn([] { return false; }, mock.Runtime());
         Refused([&] { pdn.Connect(false, false); });
         Check(!mock.bad && !mock.create && !probes, "unverified modem reached the USIM");
     }
@@ -1190,7 +1139,7 @@ void Registration() {
     for (const char* code : {"", "0010", "00101x", "0010 ", "0010123"}) {
         Mock mock;
         mock.operatorCode = code;
-        Bearer pdn([] { return false; }, [] { return true; }, mock.Runtime());
+        Bearer pdn([] { return false; }, mock.Runtime());
         Refused([&] { pdn.Connect(false, false); });
         Check(!mock.bad && !mock.create, "malformed network code");
     }
@@ -1198,7 +1147,7 @@ void Registration() {
         Mock mock;
         mock.registration = state;
         mock.operatorCode = "999001";
-        Bearer pdn([] { return false; }, [] { return true; }, mock.Runtime());
+        Bearer pdn([] { return false; }, mock.Runtime());
         pdn.Connect(false, false);
         Check(pdn.Healthy(), "three-digit MNC on registered LTE");
         mock.operatorCode = "99901";
@@ -1225,12 +1174,13 @@ void Lifecycle() {
         int probes = 0;
         bool stopping = false;
         {
-            Bearer pdn([&] { return stopping; }, [&] {
+            mock.onProbe = [&] {
                 ++probes;
                 if (kind == "operator") mock.operatorCode = "00102";
                 stopping = kind == "stop";
                 return kind != "probe";
-            }, mock.Runtime());
+            };
+            Bearer pdn([&] { return stopping; }, mock.Runtime());
             if (kind == "success") {
                 pdn.Connect(false, false);
                 Check(pdn.Healthy() && pdn.servers.size() == 2 && pdn.local == "fe80::4", "healthy session");
@@ -1245,14 +1195,16 @@ void Lifecycle() {
                 mock.ownerChanged = true;
                 Check(!pdn.Healthy(), "owner");
                 mock.ownerChanged = false;
-                mock.files.Put("imsd.env", Set(Info, "::3", "::5"));
+                mock.changed = true;
                 Check(!pdn.Healthy(), "changed handoff");
-                mock.files.Put("imsd.env", Info);
+                mock.changed = false;
                 Check(pdn.Healthy(), "restored handoff");
-                Check(chmod(mock.files.Path("imsd.env").c_str(), 0644) == 0 && !pdn.Healthy(), "unsafe handoff");
+                mock.malformed = true;
+                Check(!pdn.Healthy(), "wrong bearer object");
+                mock.malformed = false;
                 Check(pdn.Close() && pdn.Close() && !pdn.Healthy(), "close");
                 pdn.VerifyIdle();
-                mock.files.Put("imsd.env", Info);
+                mock.published = true;
                 Refused([&] { pdn.VerifyIdle(); });
             } else if (kind == "transport") {
                 pdn.Connect(false, true);
@@ -1265,7 +1217,7 @@ void Lifecycle() {
               mock.start == unsigned(attempted) && mock.remove == unsigned(shouldCreate) &&
               mock.stop == unsigned(activated), "bearer rollback");
         Check(probes == int(shouldCreate || kind == "transport" || kind == "operator" || kind == "probe" || kind == "stop"), "card checks");
-        if (kind == "conflict") Check(ReadHandoff(mock.files.Path("at-bearer")) == "other", "foreign marker removed");
+        if (kind == "conflict") Check(ReadMarker(mock.files.Path("at-bearer")) == "other", "foreign marker removed");
         else Check(!std::filesystem::exists(mock.files.Path("at-bearer")), "marker left on failure");
     }
 }
@@ -1306,7 +1258,8 @@ void Coexistence() {
         mock.data = role;
         mock.other = Data::Idle;
         unsigned probes{};
-        Bearer bearer(running, [&] { ++probes; return true; }, mock.Runtime());
+        mock.onProbe = [&] { ++probes; return true; };
+        Bearer bearer(running, mock.Runtime());
         bearer.Connect(false, false);
         Check(probes == 1 && mock.create == 1 && mock.start == 1 && bearer.Healthy(), "coexistence");
         mock.data = Data::Mms;
@@ -1330,7 +1283,8 @@ void Coexistence() {
         Mock mock;
         mock.data = role;
         unsigned probes{};
-        Bearer bearer(running, [&] { ++probes; return true; }, mock.Runtime());
+        mock.onProbe = [&] { ++probes; return true; };
+        Bearer bearer(running, mock.Runtime());
         Refused([&] { bearer.Connect(false, false); });
         Check(!probes && !mock.create && !mock.start && !mock.remove && !mock.stop && !mock.bad, "unsafe peer");
     }
@@ -1346,11 +1300,12 @@ void Coexistence() {
         mock.refuse = kind == "rejected";
         mock.malformed = kind == "malformed";
         unsigned probes{};
-        Bearer bearer(running, [&] {
+        mock.onProbe = [&] {
             ++probes;
             if (kind == "probe") mock.other = Data::Mms;
             return true;
-        }, mock.Runtime());
+        };
+        Bearer bearer(running, mock.Runtime());
         Refused([&] { bearer.Connect(false, false); });
         bool activation = kind == "rejected" || kind == "malformed";
         bool created = activation || kind == "create";
@@ -1363,7 +1318,7 @@ void Coexistence() {
     for (bool replace : {false, true}) {
         Mock mock;
         mock.data = Data::Active;
-        Bearer bearer(running, [] { return true; }, mock.Runtime());
+        Bearer bearer(running, mock.Runtime());
         bearer.Connect(false, false);
         mock.replace = replace;
         mock.leak = !replace;
@@ -1379,7 +1334,7 @@ void MonitorIdentity() {
                                      "handoff", "address", "post"}) {
         Mock mock;
         auto running = [] { return false; };
-        Bearer bearer(running, [] { return true; }, mock.Runtime());
+        Bearer bearer(running, mock.Runtime());
         bearer.Connect(false, false);
         mock.active = true;
         link::Clock::time_point now{};
@@ -1403,7 +1358,7 @@ void MonitorIdentity() {
                     if (failure == "registration") mock.nonLte = true;
                     if (failure == "disconnected") mock.connected = false;
                     if (failure == "operator") mock.operatorCode = "00102";
-                    if (failure == "handoff") mock.files.Put("imsd.env", Set(Info, "::3", "::5"));
+                    if (failure == "handoff") mock.changed = true;
                     if (failure == "address") installed = false;
                 }
                 in6_addr addr{};

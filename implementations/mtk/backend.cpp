@@ -12,20 +12,12 @@ import std;
 import Imsd;
 
 #include "mtk/backend.hpp"
-#include "mtk/card.hpp"
-#include "mm/subscriber.hpp"
 #include "mtk/policy.hpp"
 
 namespace imsd::mtk_soc {
 
 Session::Session(std::function<bool()> stopping)
-    : stopping_(std::move(stopping)), bearer_(stopping_, [this] {
-        Card::Retry retry{};
-        bool ok = Card{}.Probe(bearer_.CardPeer(), &retry);
-        if (bearer_.CardPeer() && retry != Card::Retry::Never)
-            throw mm::CardPeerMissing{retry == Card::Retry::Listener};
-        return ok;
-    }) {}
+    : stopping_(std::move(stopping)), bearer_(stopping_) {}
 
 void Session::Start(bool gen93, bool transportOnly, int waitFd, bool autoAttach) {
     struct stat st{};
@@ -61,32 +53,21 @@ mm::Release Session::Release(bool rediscover) noexcept {
 }
 
 Subscription Session::Subscriber() const {
-    if (Pinned()) {
-        // Keep both reads on the selected owner and subscription.
-        auto sub = bearer_.Subscriber();
-        return {{std::move(sub.imsi), sub.operatorId.substr(0, 3), sub.operatorId.substr(3)},
-                std::move(sub.equipment), {}, {}};
-    }
-    if (!Card{}.Probe()) throw std::runtime_error("USIM unavailable");
-    return mm::PrimarySubscription();
+    auto sub = bearer_.Subscriber();
+    return {{std::move(sub.imsi), sub.operatorId.substr(0, 3), sub.operatorId.substr(3)},
+            std::move(sub.equipment), {}, {}};
 }
 
 ProcResult Session::ReadModem(const char* option) const {
-    if (Pinned()) {
-        if (!CardCurrent()) return {};
-        auto result = RunCapture({"mmcli", "-m", ModemPath(), option});
-        if (!CardCurrent()) return {};
-        return result;
-    }
-    return RunCapture({"mmcli", "-m", "any", option});
+    if (!CardCurrent()) return {};
+    auto result = RunCapture({"mmcli", "-m", ModemPath(), option});
+    if (!CardCurrent()) return {};
+    return result;
 }
 
 std::optional<aka::AkaResult> Session::Authenticate(int, const std::string&, std::span<const std::uint8_t> challenge,
     std::span<const std::uint8_t> token, std::string&) const {
-    if (Pinned() && !CardCurrent()) return std::nullopt;
-    auto result = Card{}.Authenticate(challenge, token, bearer_.CardPeer());
-    if (Pinned() && !CardCurrent()) return std::nullopt;
-    return result;
+    return bearer_.Authenticate(challenge, token);
 }
 
 // The parent keeps the connected socket and authorization alive through

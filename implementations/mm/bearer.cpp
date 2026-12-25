@@ -76,7 +76,7 @@ Value Client::Call(const char* path, const char* iface, const char* method, GVar
                  G_VARIANT_TYPE(reply), G_DBUS_CALL_FLAGS_NO_AUTO_START,
                  timeout * 1000, nullptr, nullptr), g_variant_unref);
     if (!result) throw std::runtime_error(std::string("ModemManager D-Bus request failed: ") + method);
-    if (!g_variant_n_children(result.get())) return result;
+    if (g_variant_n_children(result.get()) != 1) return result;
     return {g_variant_get_child_value(result.get(), 0), g_variant_unref};
 }
 
@@ -122,7 +122,6 @@ void Client::FindModem() {
         modem_ = path;
     }
     Check(!modem_.empty());
-    network_ = RegisteredNetwork(Properties(modem_, Gpp));
 }
 
 int Client::State(const Value& modem) {
@@ -142,11 +141,12 @@ Client::Paths Client::Bearers() const {
     return paths;
 }
 
-void Client::SelectModem() {
+void Client::SelectModem(bool requireNetwork) {
     modem_.clear();
     owner_ = Owner();
     Check(g_dbus_is_unique_name(owner_.c_str()) && Credential("GetConnectionUnixUser") == geteuid());
     FindModem();
+    if (requireNetwork) network_ = RegisteredNetwork(Properties(modem_, Gpp));
 }
 
 std::string Client::UnlockedSim(const Value& props) {

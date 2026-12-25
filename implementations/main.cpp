@@ -4479,6 +4479,8 @@ int main(int argc, char** argv) {
     const bool waitReady = mode == "--wait-ready";
     const auto autoAttach = EnvOr("MT6293_AUTO_ATTACH", "0");
     const bool probe = mode == "--check-usim";
+    // GDBus message tracing would expose USIM challenges and session keys.
+    if (NativePdn || probe) unsetenv("G_DBUS_DEBUG");
     if (argc > 2 || (!NativePdn && backend != "qmi") ||
         (argc == 2 && !(probe || (NativePdn ? transport || check || gen93 || waitReady : session)))) {
         std::println(std::cerr, "imsd: invalid backend or option");

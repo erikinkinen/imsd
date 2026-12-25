@@ -11,8 +11,6 @@ namespace imsd::mtk_soc::mt6293 {
 namespace Management = gen93;
 
 inline constexpr char LegacyBackend[] = "mt6293";
-inline constexpr char CardSocket[] = "/run/mt6293-ims/card";
-inline constexpr char HandoffFile[] = "/run/mt6293-ims/imsd.env";
 inline constexpr char Driver[] = "mt6763-md1";
 inline constexpr char Controls[] = "/sys/kernel/debug/mt6763-md1";
 inline constexpr char ImsDevice[] = "ccmni-ims0";

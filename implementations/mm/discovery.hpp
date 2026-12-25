@@ -9,7 +9,6 @@
 namespace imsd::mm {
 
 struct DiscoveryStopped {};
-struct CardPeerMissing { bool notListening{}; };
 
 // SIGTERM can arrive on a GDBus worker. Disarm before closing the
 // descriptor and let any handler that already observed it finish.
@@ -30,32 +29,21 @@ public:
 
 class Discovery {
     GDBusConnection* bus_;
-    std::filesystem::path dir_, parentDir_;
-    std::string basename_, handoffName_, cardName_;
-    Fd notify_;
-    int parent_{-1}, runtime_{-1};
     std::array<guint, 7> subscriptions_{};
-    guint files_{}, stop_{}, debounce_{};
-    bool changed_{}, stopped_{}, failed_{};
+    guint stop_{}, debounce_{};
+    bool changed_{}, stopped_{};
 
-    void Changed(unsigned delay = 100);
+    void Changed();
 
     static void Signal(GDBusConnection*, const char*, const char*, const char*,
                        const char* member, GVariant* body, gpointer data);
 
-    void WatchRuntime();
-
-    void FileEvents();
-
 public:
-    Discovery(GDBusConnection* bus, const std::filesystem::path& handoff,
-              const std::filesystem::path& card, int stopFd);
+    Discovery(GDBusConnection* bus, int stopFd);
 
     ~Discovery();
 
-    bool CardReady() const;
-
-    void Wait(unsigned retryDelay = 0);
+    void Wait();
 };
 
 } // namespace imsd::mm

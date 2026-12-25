@@ -2,7 +2,7 @@
 // One LTE IMS bearer. The MediaTek SoC plugin owns the AT port and USIM.
 #pragma once
 
-#include "mm/bearer.hpp"
+#include "mtk/card.hpp"
 #include "mm/discovery.hpp"
 #include "mtk/platform.hpp"
 
@@ -12,30 +12,28 @@ namespace mm = imsd::mm;
 
 struct Runtime {
     std::string dir = "/run/imsd";
-    std::string handoff = Platform::HandoffFile;
     std::string md1 = Platform::Controls;
     GDBusConnection* connection = nullptr;
 };
 
-// The plugin supplies the P-CSCF list separately. Treat that file as valid
-// only while this exact connected bearer corroborates its address and link.
+// Corroborate the modem's snapshot against the exact connected bearer.
 struct Handoff {
     std::string local;
     std::vector<std::string> servers;
 };
 
 bool DataConnected(const mm::Value& bearer);
-Handoff ParseHandoff(const std::string& data, const mm::Value& bearer, bool allowRoaming);
-std::string ReadHandoff(const std::string& path);
+Handoff ParseHandoff(const mm::Value& data, const std::string& path, const mm::Value& bearer,
+                     bool allowRoaming);
 
-class Bearer : private mm::Client {
-    std::string path_, sim_;
-    unsigned peer_{};
+class Bearer : private Card {
+    std::string path_;
     bool autoAttach_{};
-    std::function<bool()> stopping_, probeCard_;
+    std::function<bool()> stopping_;
     Runtime files_;
     std::optional<management::Transport> transport_;
 
+    mm::Value Snapshot() const;
     bool HandoffGone() const noexcept;
 
     // Radio power-off can unexport the modem during release without
@@ -69,9 +67,8 @@ public:
     std::string local;
     std::vector<std::string> servers;
 
-    Bearer(std::function<bool()> stopping, std::function<bool()> probeCard,
-           Runtime files = {})
-        : stopping_(std::move(stopping)), probeCard_(std::move(probeCard)), files_(std::move(files)) {}
+    explicit Bearer(std::function<bool()> stopping, Runtime files = {})
+        : stopping_(std::move(stopping)), files_(std::move(files)) {}
     Bearer(const Bearer&) = delete;
     Bearer& operator=(const Bearer&) = delete;
     ~Bearer() { Close(); }
@@ -79,7 +76,8 @@ public:
     const std::string& ModemPath() const { return modem_; }
     const std::string& ManagerOwner() const { return owner_; }
 
-    unsigned CardPeer() const { return peer_; }
+    std::optional<aka::AkaResult> Authenticate(std::span<const std::uint8_t> challenge,
+                                               std::span<const std::uint8_t> token) const;
 
     // The slot and modem path may outlive the subscriber. The unique
     // bus name and unlocked SIM object must still belong to this session.

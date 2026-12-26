@@ -38,11 +38,13 @@ The `mtk-soc` backend supports the MT6293 (Gen93) through the
 `mt6763-md1` kernel driver and ModemManager's `mtk-soc` plugin.
 It also accepts the earlier `mtk` plugin with that same driver.
 The modem's manufacturer and model strings play no role in this check.
-Both versions require `ccmni-ims0` and the privileged
-`org.freedesktop.ModemManager1.Modem.MtkIms` D-Bus interface. The plugin
-probes the selected SIM, authenticates the network challenge and supplies
-the connected bearer's IPv6 address and P-CSCF list. Stock ModemManager
-lacks that interface. The daemon owns the bearer, IPv6 configuration, P-CSCF routes
+The backend requires `ccmni-ims0`, ModemManager's proposed
+[`Sim.Uicc` and `UiccChannel` interfaces](https://gitlab.freedesktop.org/mobile-broadband/ModemManager/-/merge_requests/1537)
+and permission to open a logical channel on the selected SIM.
+imsd probes the USIM and sends the network challenge through separate
+short-lived channels. The modem plugin supplies the IPv6 address and
+ordered P-CSCF list through the IMS bearer's `Ip6Config` dictionary
+(`address` and `pcscf`). The daemon owns the bearer, IPv6 configuration, P-CSCF routes
 and per-call RTP routing. The `net.catcrafts.IMS1` API remains available.
 This backend is experimental. End-to-end VoLTE calls still need verification.
 
@@ -57,7 +59,7 @@ roaming status ends the session. ModemManager continues to handle SMS.
 
 The optional Gen93 transport (`--check-transport` or `--gen93`) addresses
 the first subscription. The same unlocked SIM must stay selected and
-pass the plugin's card probe. If ModemManager publishes a primary slot or
+pass the USIM probe. If ModemManager publishes a primary slot or
 a slot list, it must agree with the first subscription. Kernels reporting
 per-subscription events must attribute the sole USIM detection to index
 zero. Older kernels provide totals only. Normal startup uses AT activation
@@ -65,7 +67,7 @@ and leaves this transport unused.
 
 The service uses the same readiness checks as a manual
 `IMSD_BACKEND=mtk-soc imsd --wait-ready`. It waits for an unlocked SIM,
-a registered LTE modem, the operator and the MtkIms interface.
+a registered LTE modem, the operator and the SIM's UICC interface.
 It rechecks readiness on D-Bus events and starts the normal connection
 automatically when eligible. A refused or unanswered USIM probe or
 bearer request ends the attempt. The session keeps the original
@@ -77,7 +79,8 @@ and diagnostic options are unchanged.
 An interrupted registration under `--wait-ready` can request another
 discovery pass with exit status 75. This requires an active registration
 without a pending network hold and successful local cleanup. When the
-original modem remains available, its IMS snapshot must be empty.
+original modem remains available, the IMS bearer must be gone from its
+list and its D-Bus object path.
 If radio power-off removes the modem while the
 manager is running, imsd checks the original manager for the modem and
 the separately exported bearer. Both paths must be gone for this

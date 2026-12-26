@@ -34,8 +34,8 @@ installs its security
 associations with `ip xfrm`, and plays and records audio through libpipewire.
 In practice that means a Qualcomm modem on a
 mainline kernel with working WWAN/ModemManager integration, kernel ESP, and
-PipeWire. The MediaTek backend uses a ModemManager bearer, the modem's
-privileged MtkIms interface and the selected platform's management interface.
+PipeWire. The MediaTek backend uses a ModemManager bearer, a logical
+channel on the selected SIM and the platform's management interface.
 See the README for backend selection and tested configurations.
 
 ## 2. Repository layout
@@ -1497,10 +1497,11 @@ discovery cases. It sets `IMSD_TEST_DISCOVERY=1` on an isolated session
 bus listening at `unix:path=/proc/self/cwd/bus` in a private test
 directory. Both the mock manager and the client open
 that socket directly. The tests cover owner replacement, interface
-arrival, operator, SIM, registration, call and bearer changes, late MtkIms
+arrival, operator, SIM, registration, call and bearer changes, late UICC
 export, probe rejection and SIGTERM. Run the default bearer tests separately.
-The card test checks owner credentials, SIM changes, the challenge and
-response signatures, malformed APDUs and failure without retries.
+The card test checks owner credentials, SIM changes, the channel path and
+session, APDU framing, partial responses, corrected lengths, malformed
+responses, a single AUTHENTICATE and channel closure after errors.
 The same private bus tests cover opt-in packet attachment, missing or
 unsupported SIMs, rejected requests, LTE mode selection, property bursts
 and changes of owner or SIM while a request is outstanding.
@@ -1509,10 +1510,10 @@ The discovery suite checks both active and dormant dedicated MMS
 profiles and refuses attachment while the shared data port is active.
 It also interrupts active sessions with Internet up.
 It verifies the restart decision, pinned cleanup, replaced and closed
-owner connections, bus loss, a stale handoff and a reused bearer path.
+owner connections, bus loss, a stale bearer export and a reused path.
 
 The following modes access hardware. As root, `imsd --check-usim` probes
-the plugin without sending an AKA challenge. The other modes require the
+the USIM without sending an AKA challenge. The other modes require the
 MediaTek SoC settings in the README and a root-owned 0700 runtime directory.
 Stop the service before using them. `--check-transport` exercises the
 optional Gen93 management transport up to the USIM notification.
@@ -2438,27 +2439,27 @@ driver, LTE registration, call list, bearers and card before requesting
 one IMS bearer. Home and roaming registrations are accepted, including
 their CSFB-not-preferred variants. The daemon pins the serving operator
 code and roaming state for the session and requests `allow-roaming` only
-on a visited network. The plugin owns the AT port. The daemon checks
-its handoff against the connected bearer and installs only proxy host
-routes on the dedicated interface. For a link-local handoff it solicits
+on a visited network. The plugin owns the AT port. The daemon reads the
+connected bearer's IPv6 settings and installs only proxy host routes on
+the dedicated interface. For a link-local handoff it solicits
 the advertised IPv6 prefix first. A worker rechecks the owner, registration,
 handoff and interface while the engine runs.
 The empty Voice.Calls check applies during setup and explicit idle
 verification. An IMS call appearing in ModemManager after activation
 leaves the bearer connected.
 
-The privileged `org.freedesktop.ModemManager1.Modem.MtkIms` interface is
-on the selected modem path. Use the same unique owner for every request.
-`ProbeSim(o)` selects and checks the unlocked SIM. `Authenticate(oayay)`
-takes that SIM path and the 16-byte RAND and AUTN arrays. Its single byte
-array reply contains the complete APDU response including status 90 00.
-Never trace these messages or replay an ambiguous operation. The daemon
-disables GDBus tracing before it opens the bus. `GetBearer()` returns
-`(ossas)` with bearer path, interface, local IPv6 address and P-CSCF
-addresses in network order. The idle response has path `/`, two empty
-strings and an empty array. Reject any other snapshot before activation.
-After Connect, require the exact bearer path, matching interface and
-address, and one or two distinct valid proxies.
+Use `org.freedesktop.ModemManager1.Sim.Uicc.OpenChannel(ayyu)` on the
+pinned SIM. An empty AID selects the USIM. P2 is 0x0c and the default
+inactivity timeout applies. Require a channel on that SIM and a session
+number in 1..19. Send the probe (SELECT EF_UST) and each AUTHENTICATE on
+fresh channels owned by the same bus connection. Send channel-zero APDUs
+through `org.freedesktop.ModemManager1.UiccChannel.SendApdu(ay)`.
+ModemManager encodes the channel. Keep partial data and issue at most
+four GET RESPONSE commands per reply, correcting Le only for GET RESPONSE.
+Reject malformed lengths or card failures. Close the channel on success
+and failure. Treat a failed Close as an exchange failure. Never trace
+these messages or replay an ambiguous operation. The daemon disables
+GDBus tracing before it opens the bus.
 
 Before probing and again before and after CreateBearer, read the
 pinned modem's ListBearers and inspect the other paths. Allow up to
@@ -2475,7 +2476,11 @@ Reject duplicate paths, unknown roles and any other IMS object. Discovery also w
 bearer property changes so a transient data state can clear on its own.
 
 CreateBearer must return a fresh path with the requested IMS profile.
-The running session checks that path and the MtkIms snapshot. Changes
+After Connect, read the connected bearer's properties together. Require
+the dedicated interface and an active, unsuspended IMS bearer. Validate
+the IPv6 address, method, prefix and ordered `pcscf` string array in
+`Ip6Config`. Require one or two distinct unicast proxies. The running
+session rechecks the bearer path, configuration and proxy order. Changes
 to the independently managed Internet or MMS connection do not force IMS
 re-registration. During rollback or shutdown, verify the IMS profile
 again before Disconnect and DeleteBearer, then check that the path is
@@ -2486,11 +2491,12 @@ active session loses the monitored bearer or link, the pinned manager
 or the bus. A provider export conflict alone is insufficient. Check
 registration and network holds after the engine thread joins. Explicit
 termination, refused activation and failed cleanup never request a pass.
-If the bearer has disappeared but the modem remains, require an empty
-snapshot from its owner. After loss of the bus, owner or modem there is
-no surviving endpoint to query. The next discovery must reject stale IMS
-objects and snapshots just as on first start. Never direct teardown to
-a new owner.
+When the bearer leaves the list, confirm that its original path is empty
+by introspecting it on the pinned owner. If the modem also disappears,
+verify its absence through ObjectManager. After loss of the bus or owner
+there is no surviving endpoint to query. The next discovery must reject
+stale IMS objects just as on first start. Never direct teardown to a new
+owner.
 
 With `--wait-ready`, the daemon holds the runtime lock while waiting.
 With `MT6293_AUTO_ATTACH=1`, a registered, detached modem with no
@@ -2511,8 +2517,11 @@ The modem must still be idle with the same unlocked SIM after the probe.
 Bearer creation, activation and health checks require the pinned SIM path
 and unlocked state. Bring-up reads the subscriber and equipment properties
 from the pinned bus owner and paths without repeating the probe. The card
-exchange checks the owner, credentials, platform and SIM
-before and after authentication. Location and packet-service queries use
+exchange checks the owner, credentials, platform and SIM.
+Check the entire bearer before sending a challenge and before accepting
+the result. If the registration, bearer, address or proxy list changed
+during authentication, erase the answer and fail without replaying it.
+Location and packet-service queries use
 the same modem path and discard replies when the owner or SIM changed.
 The usual session teardown applies.
 SIGTERM and SIGINT wake an idle wait through a scoped eventfd.

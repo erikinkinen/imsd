@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <gio/gio.h>
+#include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -78,18 +79,14 @@ bool DataConnected(const Value& bearer) {
     return true;
 }
 
-Handoff ParseHandoff(const Value& data, const std::string& path, const Value& bearer, bool allowRoaming) {
-    Check(g_variant_is_of_type(data.get(), G_VARIANT_TYPE("(ossas)")));
-    const char *actual, *device, *local;
-    GVariant* list;
-    g_variant_get(data.get(), "(&o&s&s@as)", &actual, &device, &local, &list);
-    Value proxies(list, g_variant_unref);
-    Check(path == actual && std::string_view(device) == Device);
-    Handoff result{local, {}};
-    auto ip = Field(bearer, "Ip6Config", "a{sv}");
+Handoff ParseHandoff(const Value& bearer, bool allowRoaming) {
     CheckImsProfile(bearer, allowRoaming);
     Check(Flag(bearer, "Connected") && Text(bearer, "Interface") == Device &&
-          Text(ip, "address") == result.local);
+          Number(bearer, "BearerType") == 1 && !Flag(bearer, "Multiplexed") &&
+          !Flag(bearer, "Suspended") && !Flag(bearer, "DisconnectRequest"));
+    auto ip = Field(bearer, "Ip6Config", "a{sv}");
+    auto proxies = Field(ip, "pcscf", "as");
+    Handoff result{Text(ip, "address"), {}};
     if (ValidLinkLocal(result.local))
         Check(Number(ip, "method") == 3 && Number(ip, "prefix") == 64);
     else
@@ -106,28 +103,24 @@ Handoff ParseHandoff(const Value& data, const std::string& path, const Value& be
     return result;
 }
 
-Value Bearer::Snapshot() const {
-    return Call(modem_.c_str(), MtkIms, "GetBearer", nullptr, "(ossas)");
-}
-
-bool Bearer::HandoffGone() const noexcept {
+bool Bearer::BearerGone() const noexcept {
     try {
-        Value empty(g_variant_ref_sink(g_variant_new("(ossas)", "/", "", "", nullptr)), g_variant_unref);
-        return g_variant_equal(Snapshot().get(), empty.get());
-    } catch (...) { return false; }
-}
-
-bool Bearer::RemovedWithModem() const noexcept {
-    try {
-        auto objects = ManagedObjects();
-        mm::Value modem(g_variant_lookup_value(objects.get(), modem_.c_str(), nullptr), g_variant_unref);
-        if (modem) return false;
         auto xml = Call(path_.c_str(), "org.freedesktop.DBus.Introspectable", "Introspect", nullptr, "(s)");
         std::unique_ptr<GDBusNodeInfo, decltype(&g_dbus_node_info_unref)> node(
             g_dbus_node_info_new_for_xml(g_variant_get_string(xml.get(), nullptr), nullptr),
             g_dbus_node_info_unref);
         return node && !(node->interfaces && node->interfaces[0]) &&
                !(node->nodes && node->nodes[0]);
+    } catch (...) { return false; }
+}
+
+// Radio power-off can unexport the modem during release without
+// changing the manager's unique name.
+bool Bearer::RemovedWithModem() const noexcept {
+    try {
+        auto objects = ManagedObjects();
+        mm::Value modem(g_variant_lookup_value(objects.get(), modem_.c_str(), nullptr), g_variant_unref);
+        return !modem && BearerGone();
     } catch (...) { return false; }
 }
 
@@ -193,7 +186,7 @@ mm::Value Bearer::Idle(bool* needsAttach, Paths* existing) const {
         if (DataConnected(Properties(path, mm::Session))) ++active;
     }
     mm::Check(active == unsigned(State(props) == 11));
-    mm::Check(HandoffGone() && !stopping_() && Owner() == owner_);
+    mm::Check(!stopping_() && Owner() == owner_);
     if (existing) *existing = std::move(paths);
     return props;
 }
@@ -220,11 +213,12 @@ void Bearer::Discover(int waitFd) {
         try {
             SelectModem();
             sim_ = UnlockedSim(Idle(&attach));
+            Properties(sim_, Uicc);
             bool confirm = false;
             Idle(&confirm);
             mm::Check(attach == confirm && Owner() == owner_ && !stopping_());
         } catch (const std::runtime_error&) {
-            // The service, MtkIms interface, SIM and operator may appear
+            // The service, UICC interface, SIM and operator may appear
             // independently. Only these read-only checks may be retried.
             changes.Wait();
             continue;
@@ -251,8 +245,7 @@ Handoff Bearer::CurrentHandoff() const {
     // Data may come and go independently. Only the IMS bearer
     // and its handoff participate in the running session's health.
     mm::Check(Bearers().contains(path_));
-    auto props = Properties(path_, mm::Session);
-    auto data = ParseHandoff(Snapshot(), path_, props, network_.roaming);
+    auto data = ParseHandoff(Properties(path_, mm::Session), network_.roaming);
     mm::Check(CardCurrent());
     return data;
 }
@@ -294,9 +287,15 @@ bool Bearer::CardCurrent() const {
 
 std::optional<aka::AkaResult> Bearer::Authenticate(std::span<const std::uint8_t> challenge,
                                                   std::span<const std::uint8_t> token) const {
-    if (path_.empty() || stopping_()) return std::nullopt;
+    // The SIM can stay unlocked while the IMS bearer changes underneath
+    // a challenge. Bind the request and its answer to the same session.
+    if (stopping_() || !Healthy()) return std::nullopt;
     auto result = Card::Authenticate(challenge, token);
-    if (stopping_()) return std::nullopt;
+    if (result && (stopping_() || !Healthy())) {
+        for (auto* value : {&result->res, &result->ck, &result->ik})
+            explicit_bzero(value->data(), value->size());
+        return std::nullopt;
+    }
     return result;
 }
 
@@ -394,8 +393,9 @@ mm::Release Bearer::Release(bool rediscover) noexcept {
                 return mm::Release::Vanished;
             }
             if (!Bearers().contains(path_)) {
+                bool gone = BearerGone();
                 path_.clear();
-                return HandoffGone() ? mm::Release::Vanished : mm::Release::Incomplete;
+                return gone ? mm::Release::Vanished : mm::Release::Incomplete;
             }
         } catch (...) {} // still try the pinned path
     }
@@ -416,9 +416,10 @@ mm::Release Bearer::Release(bool rediscover) noexcept {
         mm::Check(!Bearers().contains(path_));
     } catch (...) { ok = false; }
     bool removed = rediscover && !ok && RemovedWithModem();
+    if (ok && rediscover) ok = BearerGone();
     path_.clear();
     if (removed) return mm::Release::Vanished;
-    if (!ok || (rediscover && !HandoffGone())) return mm::Release::Incomplete;
+    if (!ok) return mm::Release::Incomplete;
     return mm::Release::Clean;
 }
 

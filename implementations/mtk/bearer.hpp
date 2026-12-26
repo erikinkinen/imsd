@@ -16,15 +16,14 @@ struct Runtime {
     GDBusConnection* connection = nullptr;
 };
 
-// Corroborate the modem's snapshot against the exact connected bearer.
+// IPv6 configuration and ordered P-CSCF addresses from one connected bearer.
 struct Handoff {
     std::string local;
     std::vector<std::string> servers;
 };
 
 bool DataConnected(const mm::Value& bearer);
-Handoff ParseHandoff(const mm::Value& data, const std::string& path, const mm::Value& bearer,
-                     bool allowRoaming);
+Handoff ParseHandoff(const mm::Value& bearer, bool allowRoaming);
 
 class Bearer : private Card {
     std::string path_;
@@ -33,13 +32,9 @@ class Bearer : private Card {
     Runtime files_;
     std::optional<management::Transport> transport_;
 
-    mm::Value Snapshot() const;
-    bool HandoffGone() const noexcept;
-
-    // Radio power-off can unexport the modem during release without
-    // changing the manager's unique name. MM exports bearers separately
-    // from ObjectManager. Require GDBus's empty node for the old path,
-    // since GetAll can return UnknownMethod even on an exported object.
+    // MM exports bearers separately from ObjectManager. Require GDBus's
+    // empty node since GetAll can fail even on an exported object.
+    bool BearerGone() const noexcept;
     bool RemovedWithModem() const noexcept;
 
     // MM slot numbers start at one. Current single-subscription plugins

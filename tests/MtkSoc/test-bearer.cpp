@@ -47,14 +47,6 @@ struct Temp {
 
 constexpr char Path[] = "/org/freedesktop/ModemManager1/Bearer/7";
 
-GVariant* Info(const char* local = "fe80::4", const char* device = "ccmni-ims0",
-               const char* path = Path, std::initializer_list<const char*> servers = {"2001:db8::2", "2001:db8::3"}) {
-    GVariantBuilder list;
-    g_variant_builder_init(&list, G_VARIANT_TYPE("as"));
-    for (auto server : servers) g_variant_builder_add(&list, "s", server);
-    return g_variant_new("(ossas)", path, device, local, &list);
-}
-
 std::string ReadMarker(const std::string& path) {
     struct stat st{};
     Check(lstat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == geteuid() &&
@@ -69,13 +61,27 @@ std::string Set(std::string s, std::string_view from, std::string_view to) {
     return s.replace(s.find(from), from.size(), to);
 }
 
+GVariant* Proxies(std::initializer_list<const char*> servers = {"2001:db8::2", "2001:db8::3"}) {
+    GVariantBuilder list;
+    g_variant_builder_init(&list, G_VARIANT_TYPE("as"));
+    for (auto server : servers) g_variant_builder_add(&list, "s", server);
+    return g_variant_builder_end(&list);
+}
+
 GVariant* BearerProperties(bool connected, const char* local = "fe80::4", unsigned method = 3,
-                           unsigned prefix = 64, bool roaming = false) {
+                           unsigned prefix = 64, bool roaming = false, GVariant* proxies = Proxies(),
+                           const char* device = Device, bool suspended = false) {
+    auto ip = g_variant_new_parsed("{'method': <%u>, 'prefix': <%u>, 'address': <%s>}", method, prefix, local);
+    mm::Value value(ip, g_variant_unref);
+    GVariantDict config;
+    g_variant_dict_init(&config, ip);
+    if (proxies) g_variant_dict_insert_value(&config, "pcscf", proxies);
     return g_variant_new_parsed(
-        "{'Connected': <%b>, 'Interface': <%s>,"
+        "{'Connected': <%b>, 'Interface': <%s>, 'BearerType': <uint32 1>, 'Suspended': <%b>,"
+        " 'Multiplexed': <false>, 'DisconnectRequest': <false>,"
         " 'Properties': <{'apn-type': <uint32 4>, 'apn': <'ims'>, 'ip-type': <uint32 4>, 'allow-roaming': <%b>}>,"
-        " 'Ip6Config': <{'method': <%u>, 'prefix': <%u>, 'address': <%s>}>}",
-        connected, connected ? "ccmni-ims0" : "", roaming, method, prefix, local);
+        " 'Ip6Config': <%*>}",
+        connected, connected ? device : "", suspended, roaming, g_variant_dict_end(&config));
 }
 
 enum class Data {
@@ -112,30 +118,28 @@ GVariant* DataProperties(Data data) {
 }
 
 void HandoffTests() {
-    auto parse = [](GVariant* data, GVariant* props) {
-        return ParseHandoff(mm::Value(g_variant_ref_sink(data), g_variant_unref), Path,
-                            mm::Value(g_variant_ref_sink(props), g_variant_unref), false);
+    auto parse = [](GVariant* props) {
+        return ParseHandoff(mm::Value(g_variant_ref_sink(props), g_variant_unref), false);
     };
-    Check(parse(Info(), BearerProperties(true)).servers ==
+    Check(parse(BearerProperties(true)).servers ==
           std::vector<std::string>{"2001:db8::2", "2001:db8::3"}, "ordered discovery addresses");
     for (auto list : std::initializer_list<std::initializer_list<const char*>>{
              {}, {"2001:db8::2", "2001:db8::2"}, {"2001:db8::2", "2001:db8::3", "2001:db8::4"},
              {"fe80::4"}, {"2001:db8::2%eth0"}, {"2001:db8::3\nX=value"}, {""}})
-        Refused([&] { parse(Info("fe80::4", Device, Path, list), BearerProperties(true)); });
-    Refused([&] { parse(g_variant_new("()"), BearerProperties(true)); });
-    Refused([&] { parse(Info("fe80::4", Device, "/foreign"), BearerProperties(true)); });
-    Refused([&] { parse(Info("fe80::4", "ccmni0"), BearerProperties(true)); });
-    Refused([&] { parse(Info("fe80::6"), BearerProperties(true)); });
-    Refused([&] { parse(Info(), BearerProperties(false)); });
-    Refused([&] { parse(Info(), BearerProperties(true, "fe80::4", 3, 64, true)); });
-    Refused([&] { parse(Info(), BearerProperties(true, "fe80::4", 2)); });
-    Refused([&] { parse(Info(), BearerProperties(true, "fe80::4", 3, 128)); });
+        Refused([&] { parse(BearerProperties(true, "fe80::4", 3, 64, false, Proxies(list))); });
+    Refused([&] { parse(BearerProperties(true, "fe80::4", 3, 64, false, nullptr)); });
+    Refused([&] { parse(BearerProperties(true, "fe80::4", 3, 64, false, g_variant_new_string("2001:db8::2"))); });
+    Refused([&] { parse(BearerProperties(true, "fe80::4", 3, 64, false, Proxies(), "ccmni0")); });
+    Refused([&] { parse(BearerProperties(true, "fe80::4", 3, 64, false, Proxies(), Device, true)); });
+    Refused([&] { parse(BearerProperties(false)); });
+    Refused([&] { parse(BearerProperties(true, "fe80::4", 3, 64, true)); });
+    Refused([&] { parse(BearerProperties(true, "fe80::4", 2)); });
+    Refused([&] { parse(BearerProperties(true, "fe80::4", 3, 128)); });
     for (auto address : {"fe80::", "fe80:1234::4", "::4", "fe80::4%1", "2001:db8::4"})
-        Refused([&] { parse(Info(address), BearerProperties(true, address)); });
-    Check(parse(Info("2001:db8::4"), BearerProperties(true, "2001:db8::4", 2, 128)).local ==
-          "2001:db8::4", "static PDN");
-    Refused([&] { parse(Info("2001:db8::4"), BearerProperties(true, "2001:db8::4", 2, 64)); });
-    Refused([&] { parse(Info("2001:db8::2"), BearerProperties(true, "2001:db8::2", 2, 128)); });
+        Refused([&] { parse(BearerProperties(true, address)); });
+    Check(parse(BearerProperties(true, "2001:db8::4", 2, 128)).local == "2001:db8::4", "static PDN");
+    Refused([&] { parse(BearerProperties(true, "2001:db8::4", 2, 64)); });
+    Refused([&] { parse(BearerProperties(true, "2001:db8::2", 2, 128)); });
 }
 
 constexpr char Ready[] =
@@ -181,8 +185,10 @@ struct Mock {
     Connection client{nullptr, g_object_unref}, server{nullptr, g_object_unref};
     guint filter{};
     std::atomic<bool> created{}, connected{}, bad{};
-    std::atomic<bool> published{}, changed{}, unavailable{}, releaseOnProbe{};
+    std::string channel;
+    std::atomic<bool> changed{}, unavailable{}, releaseOnProbe{};
     std::function<bool()> onProbe;
+    std::function<void()> onChallenge;
     std::atomic<unsigned> create{}, start{}, stop{}, remove{};
     std::atomic<bool> ownerChanged{}, foreign{}, active{}, emergency{}, nonLte{};
     std::atomic<unsigned> allowed{14}, packet{2}, attach{};
@@ -227,7 +233,8 @@ struct Mock {
         auto& self = *static_cast<Mock*>(user);
         // Let GDBus itself handle the absent paths, including Introspect.
         auto path = std::string_view(g_dbus_message_get_path(message));
-        if (self.missing && (path == Modem || (path == Path && !self.created && !self.failIntrospection)))
+        if ((self.missing && path == Modem) ||
+            (path == Path && !self.created && !self.occupied && !self.stale && !self.failIntrospection))
             return message;
         GDBusMessage* answer = nullptr;
         try {
@@ -270,40 +277,54 @@ struct Mock {
             return g_variant_new_parsed("({%o: {%s: @a{sv} {}}},)", Modem, mm::Modem);
         }
         if (method == "Introspect") {
-            Check(path == Path && missing, "unexpected introspection");
+            Check(path == Path, "unexpected introspection");
             if (failIntrospection) return nullptr;
             return g_variant_new("(s)", "<node><interface name='org.freedesktop.ModemManager1.Bearer'/></node>");
         }
         if (failAccess && (path == Modem || path == Path)) return nullptr;
-        if (method == "GetBearer" || method == "ProbeSim" || method == "Authenticate") {
-            Check(path == Modem && std::string_view(g_dbus_message_get_interface(msg)) == MtkIms,
-                  "wrong private interface");
-            if (method == "GetBearer") {
-                Check(!args, "snapshot arguments");
-                if (unavailable) return nullptr;
-                if (!published) return Info("", "", "/", {});
-                if (malformed) return Info("fe80::4", Device, Other);
-                if (changed) return Info("fe80::4", Device, Path, {"2001:db8::2", "2001:db8::5"});
-                return Info();
-            }
-            auto auth = method == "Authenticate";
-            Check(args && g_variant_is_of_type(args, G_VARIANT_TYPE(auth ? "(oayay)" : "(o)")), "card arguments");
-            const char* sim;
-            g_variant_get_child(args, 0, "&o", &sim);
-            Check(!locked && !noSim && std::string_view(sim) == (swapped ? Replacement : Primary),
+        auto iface = std::string_view(g_dbus_message_get_interface(msg));
+        if (method == "OpenChannel") {
+            Check(!unavailable && !locked && !noSim && path == (swapped ? Replacement : Primary) &&
+                  iface == Uicc && channel.empty() && g_variant_is_of_type(args, G_VARIANT_TYPE("(ayyu)")),
                   "wrong USIM");
-            if (auth) {
+            channel = std::string(path) + "/Channel/7";
+            return g_variant_new_parsed("(%o, byte 7, [byte 0x90, 0])", channel.c_str());
+        }
+        if (method == "Close") {
+            Check(path == channel && iface == UiccChannel && !args, "wrong channel close");
+            channel.clear();
+            return g_variant_new("()");
+        }
+        if (method == "SendApdu") {
+            Check(path == channel && iface == UiccChannel && g_variant_is_of_type(args, G_VARIANT_TYPE("(ay)")),
+                  "wrong channel");
+            mm::Value value(g_variant_get_child_value(args, 0), g_variant_unref);
+            gsize len{};
+            auto data = static_cast<const guint8*>(g_variant_get_fixed_array(value.get(), &len, 1));
+            Check(len >= 2 && !data[0], "APDU channel");
+            if (data[1] == 0x88) {
                 Check(connected && ++challenges == 1, "repeated or unbound USIM request");
-                return nullptr; // No retry on an ambiguous failure.
+                if (!onChallenge) return nullptr; // No retry on an ambiguous failure.
+                onChallenge();
+                guint8 response[46]{0xdb, 8};
+                response[10] = response[27] = 16;
+                response[44] = 0x90;
+                return g_variant_new("(@ay)", g_variant_new_fixed_array(G_VARIANT_TYPE_BYTE, response,
+                                                                         sizeof response, 1));
             }
+            Check(data[1] == 0xa4, "expected SELECT");
             if (onProbe && !onProbe()) return nullptr;
             if (releaseOnProbe) DropName();
-            return g_variant_new("()");
+            return g_variant_new_parsed("([byte 0x90, 0],)");
         }
         if (method == "GetAll") {
             const char* iface;
             g_variant_get(args, "(&s)", &iface);
             std::string_view name = iface;
+            if (name == Uicc) {
+                Check(path == (swapped ? Replacement : Primary), "wrong SIM path");
+                return unavailable ? nullptr : g_variant_new_parsed("(@a{sv} {},)");
+            }
             if (name == mm::Sim) {
                 Check(path == Primary && connected && !swapped && !locked, "wrong SIM object");
                 ++simReads;
@@ -347,7 +368,8 @@ struct Mock {
             if (name == mm::Session && replace)
                 return g_variant_new("(@a{sv})", DataProperties(Data::Active));
             if (name == mm::Session)
-                return g_variant_new("(@a{sv})", BearerProperties(connected, "fe80::4", 3, 64, allowRoaming));
+                return g_variant_new("(@a{sv})", BearerProperties(connected, "fe80::4", 3, 64, allowRoaming,
+                    malformed ? nullptr : changed ? Proxies({"2001:db8::2", "2001:db8::5"}) : Proxies()));
         }
         if (method == "ListBearers") {
             if (++lists == blockAt) occupied = true;
@@ -360,7 +382,6 @@ struct Mock {
             if (removeAfterList) {
                 created = connected = false;
                 missing = true;
-                published = false;
             }
             return g_variant_new("(ao)", &list);
         }
@@ -396,7 +417,6 @@ struct Mock {
                   (autoGen93 ? !std::filesystem::exists(marker) : ReadMarker(marker) == Path), "wrong marker");
             ++start;
             if (refuse) return nullptr;
-            published = true;
             connected = true;
             ownerChanged = changeOwner.load();
             return g_variant_new("()");
@@ -404,7 +424,6 @@ struct Mock {
         if (start) Check(!std::filesystem::exists(files.Path("at-bearer")), "marker leaked");
         if (method == "Disconnect") {
             Check(connected && path == Path, "disconnect");
-            if (!stale) published = false;
             connected = false;
             ++stop;
             return g_variant_new("()");
@@ -469,7 +488,7 @@ void AttachmentTests() {
         mock.occupied = kind == "bearer";
         if (kind == "modes") mock.allowed = 6;
         if (kind == "searching") mock.registration = 2;
-        if (kind == "handoff") mock.published = true;
+        if (kind == "handoff") mock.data = Data::StaleAddress;
         unsigned probes{};
         mock.onProbe = [&] { ++probes; return true; };
         Bearer bearer(running, mock.Runtime());
@@ -636,7 +655,7 @@ void ModemRemovalTests() {
             mock.connected = false;
             mock.failInventory = kind == "unknown";
             mock.failIntrospection = kind == "no-introspection";
-            mock.published = kind == "stale";
+            mock.stale = kind == "stale";
         }
         auto result = bearer.Release(kind != "stop");
         if (kind == "removed" || kind == "after-list")
@@ -645,7 +664,7 @@ void ModemRemovalTests() {
             Check(result == mm::Release::Incomplete, "unverified modem removal accepted");
         Check(!mock.stop && !mock.remove && !mock.bad && bearer.Close(), "unexpected teardown");
     }
-    std::puts("PASS modem removal before or during release, stale handoff, orphan and failed reads");
+    std::puts("PASS modem removal before or during release, stale bearer export, orphan and failed reads");
 }
 
 void RecoveryTests() {
@@ -671,7 +690,6 @@ void RecoveryTests() {
             Check(!bearer.Healthy() && bearer.Interrupted(mm::Loss::Monitor), "radio loss");
         } else if (kind == "gone") {
             old.created = old.connected = false;
-            old.published = false;
             Check(!bearer.Healthy(), "disappeared bearer");
             expected = mm::Release::Vanished;
             cleanup = false;
@@ -679,7 +697,6 @@ void RecoveryTests() {
             Own(next, true, true);
             if (kind == "owner") {
                 Check(g_dbus_connection_close_sync(old.server.get(), nullptr, nullptr), "retire owner");
-                old.published = false;
                 expected = mm::Release::Vanished;
                 cleanup = false;
             } else Own(old, false);
@@ -700,7 +717,7 @@ void RecoveryTests() {
               old.remove == unsigned(cleanup) && !old.bad && !next.bad && !next.stop && !next.remove &&
               !next.create && old.data == Data::Active && next.data == Data::Active, "isolated recovery");
     }
-    std::puts("PASS MT6293 recovery eligibility, radio loss, owner and bus loss, stale handoff and unsafe rollback");
+    std::puts("PASS MT6293 recovery eligibility, radio loss, owner and bus loss, stale bearer export and unsafe rollback");
 }
 
 void BackendTests() {
@@ -861,11 +878,11 @@ void DiscoveryTests() {
         mock.onProbe = [&] { ++probes; return true; };
         Bearer bearer(running, mock.Runtime());
         std::function<void()> tick = [&] {
-            Check(!mock.create && !probes && ++step == 1 && mock.reads == 1, "late IMS interface");
+            Check(!mock.create && !probes && ++step == 1 && mock.reads == 1, "late UICC interface");
             mock.unavailable = false;
             Check(g_dbus_connection_emit_signal(mock.server.get(), nullptr, mm::Root,
                 "org.freedesktop.DBus.ObjectManager", "InterfacesAdded",
-                g_variant_new_parsed("(%o, {%s: @a{sv} {}})", Modem, MtkIms), nullptr), "IMS added");
+                g_variant_new_parsed("(%o, {%s: @a{sv} {}})", Primary, Uicc), nullptr), "UICC added");
         };
         guint id = g_timeout_add(240, Tick, &tick);
         Refused([&] { bearer.Connect(false, false, wake.Get()); });
@@ -873,7 +890,7 @@ void DiscoveryTests() {
         Check(step == 1 && probes == 1 && mock.create == 1 && mock.start == 1 &&
               mock.remove == 1 && !mock.bad, "repeated rejected activation");
         Own(mock, false);
-        std::puts("PASS late MtkIms interface, one rejected activation and cleanup");
+        std::puts("PASS late UICC interface, one rejected activation and cleanup");
     }
     {
         Mock mock(true);
@@ -1242,11 +1259,11 @@ void Lifecycle() {
                 mock.changed = false;
                 Check(pdn.Healthy(), "restored handoff");
                 mock.malformed = true;
-                Check(!pdn.Healthy(), "wrong bearer object");
+                Check(!pdn.Healthy(), "missing P-CSCF list");
                 mock.malformed = false;
                 Check(pdn.Close() && pdn.Close() && !pdn.Healthy(), "close");
                 pdn.VerifyIdle();
-                mock.published = true;
+                mock.occupied = true;
                 Refused([&] { pdn.VerifyIdle(); });
             } else if (kind == "transport") {
                 pdn.Connect(false, true);
@@ -1370,6 +1387,32 @@ void Coexistence() {
     std::puts("PASS unknown, duplicate and inconsistent peers, stale paths, activation rollback and release checks");
 }
 
+void Authentication() {
+    for (std::string_view failure : {"none", "disconnected", "changed", "operator", "stopping"}) {
+        for (bool during : {false, true}) {
+            Mock mock;
+            mock.data = Data::Active; // Keep modem state CONNECTED even after IMS loss.
+            std::atomic<bool> stop{};
+            Bearer bearer([&] { return stop.load(); }, mock.Runtime());
+            auto change = [&] {
+                if (failure == "disconnected") mock.connected = false;
+                if (failure == "changed") mock.changed = true;
+                if (failure == "operator") mock.operatorCode = "00102";
+                if (failure == "stopping") stop = true;
+            };
+            mock.onChallenge = [&] { if (during) change(); };
+            bearer.Connect(false, false);
+            if (!during) change();
+            std::array<std::uint8_t, 16> bytes{};
+            auto result = bearer.Authenticate(bytes, bytes);
+            Check(bool(result) == (failure == "none") &&
+                  mock.challenges == unsigned(during || failure == "none"), "challenge escaped bearer");
+            Check(bearer.Close() && mock.remove == 1 && !mock.bad, "authentication cleanup");
+        }
+    }
+    std::puts("PASS bearer loss, P-CSCF or operator change and shutdown before or during a single challenge");
+}
+
 void MonitorIdentity() {
     using namespace std::chrono_literals;
     for (std::string_view failure : {"none", "owner", "operator", "registration", "disconnected",
@@ -1435,6 +1478,7 @@ int main() {
     Registration();
     Lifecycle();
     Coexistence();
+    Authentication();
     MonitorIdentity();
     std::puts("PASS MT6293 handoff, Gen93 controls, isolated GDBus lifecycle and renewal ownership");
 }

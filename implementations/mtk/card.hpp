@@ -5,7 +5,8 @@
 
 namespace imsd::mtk_soc {
 
-inline constexpr char MtkIms[] = "org.freedesktop.ModemManager1.Modem.MtkIms";
+inline constexpr char Uicc[] = "org.freedesktop.ModemManager1.Sim.Uicc";
+inline constexpr char UiccChannel[] = "org.freedesktop.ModemManager1.UiccChannel";
 
 // Keep USIM operations on the same unique owner, modem and unlocked SIM
 // as the bearer. Only ModemManager performs application selection and AT I/O.
@@ -16,6 +17,10 @@ protected:
     static void CheckPlatform(const mm::Value& modem);
     bool SimCurrent() const;
     void ProbeSim() const;
+
+private:
+    std::size_t Exchange(std::span<const std::uint8_t> command,
+                         std::span<std::uint8_t, 258> response) const;
 
 public:
     bool Probe(GDBusConnection* connection = nullptr);

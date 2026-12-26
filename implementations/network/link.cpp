@@ -273,19 +273,27 @@ bool Link::Usable() const noexcept {
     catch (...) { return false; }
 }
 
+// The SIP engine reads the boot-clock deadline. Only the monitor owns
+// the address and may start a solicitation or extend its lifetime.
+double Link::RenewalAt() const noexcept {
+    auto at = renew_.load();
+    if (at == link::Clock::time_point::max()) return 0;
+    return std::chrono::duration<double>(at.time_since_epoch()).count();
+}
+
 Link::Maintenance Link::Maintain(const link::Stopping& stopping, const std::function<bool()>& owned) noexcept {
     auto current = [&] { return !stopping() && Usable(); };
     auto verify = [&] { link::Require(current() && owned() && current()); };
     try {
         verify();
-        if (sys_.now() < renew_) return Maintenance::Current;
+        if (sys_.now() < renew_.load()) return Maintenance::Current;
         link::Prefix prefix;
         try {
             prefix = sys_.solicit(local_, index_, [&] { return !current(); }, &prefix_);
         } catch (const link::Timeout&) {
             verify();
             // Retain only the unexpired lease. Never extend it on silence.
-            renew_ = sys_.now() + std::chrono::seconds(3);
+            renew_ = std::min(expiry_.load(), sys_.now() + std::chrono::seconds(3));
             return Maintenance::Retry;
         }
         auto received = sys_.now();
@@ -311,6 +319,7 @@ Link::Maintenance Link::Maintain(const link::Stopping& stopping, const std::func
         return Maintenance::Renewed;
     } catch (...) {
         expiry_.store(link::Clock::time_point::min());
+        renew_ = link::Clock::time_point::max();
         return Maintenance::Lost;
     }
 }

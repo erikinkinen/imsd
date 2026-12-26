@@ -75,6 +75,7 @@ public:
     const std::string& Device() const { return profile_.device; }
     bool Current() const noexcept;
     bool Usable() const noexcept;
+    double RenewalAt() const noexcept;
 
     enum class Maintenance { Current, Renewed, Retry, Lost };
 
@@ -99,7 +100,7 @@ private:
     std::string address_;
     std::vector<link::Args> undo_;
     std::vector<std::pair<std::string, std::string>> saved_;
-    link::Clock::time_point renew_ = link::Clock::time_point::max();
+    std::atomic<link::Clock::time_point> renew_{link::Clock::time_point::max()};
     std::atomic<link::Clock::time_point> expiry_{link::Clock::time_point::max()};
 };
 

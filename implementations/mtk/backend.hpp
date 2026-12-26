@@ -8,6 +8,8 @@
 
 namespace imsd::mtk_soc {
 
+bool SuspendRetention(const std::filesystem::path& sysfs);
+
 // Keep the IMS network configuration tied to this single PDN.
 class Session final : public imsd::Backend, public ManagedBearer {
 public:
@@ -26,7 +28,8 @@ public:
     std::string Interface() const override { return Device; }
     int MediaPort() const override { return Media::Port; }
     ManagedBearer* Managed() override { return this; }
-    bool RetainsBearerOnSuspend() const override { return Platform::RetainsBearerOnSuspend; }
+    bool RetainsBearerOnSuspend() const override { return retained_; }
+    double AddressRenewal() const override { return network.RenewalAt(); }
     const std::string& Address() const override { return local; }
     Subscription Subscriber() const override;
     ProcResult ReadModem(const char* option) const override;
@@ -51,6 +54,7 @@ private:
 
     Link network;
     std::string local;
+    bool retained_ = false;
 };
 
 } // namespace imsd::mtk_soc

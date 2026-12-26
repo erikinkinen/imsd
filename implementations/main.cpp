@@ -1436,7 +1436,8 @@ struct SleepLock {
     int fd = -1;         // the inhibitor's file descriptor (-1: not held)
 };
 SleepLock CallLock{"a call", true};
-SleepLock WorkLock{"a registration step or a text in flight", false};
+SleepLock WorkLock{"IMS renewal or a text in flight", false};
+std::atomic<double> ResumedAt{0};   // logind on the bus thread, consumed once by the SIP loop
 int WorksInFlight = 0;           // the engine's Work events, true less false: what wants the work's lock now (a step that waits out a hold is not in it)
 bool NoSleepLockTold = false;   // the journal has a refusal's line since a call's lock was last given
 void HoldSleepOff(SleepLock& lock, bool want) {
@@ -1480,6 +1481,7 @@ void OnPrepareForSleep(GDBusConnection*, const gchar*, const gchar*, const gchar
     gboolean entering = TRUE;
     g_variant_get(params, "(b)", &entering);
     if (entering) return;
+    ResumedAt.store(Boot());
     HoldSleepOff(CallLock, CallLock.want);
     HoldSleepOff(WorkLock, WorkLock.want);
 }
@@ -1570,12 +1572,20 @@ void PostEvent(std::unique_ptr<Event> ev) {
     g_idle_add(OnIdleEvent, ev.release());
 }
 
+void PostWork(bool on) {
+    auto ev = std::make_unique<Event>();
+    ev->type = Event::Type::Work; ev->on = on;
+    PostEvent(std::move(ev));
+}
+
 // ================= engine ==================================================
 class Engine : public imsd::provider::VoiceControl {
 public:
     Engine(imsd::Backend& backend, bool provideVoice) : provideVoice_(provideVoice), backend_(backend) {
         if (!retainsBearer_)
             std::println(std::cerr, "imsd: no registration wake alarm (suspend releases the IMS bearer)");
+        else if (managed_)
+            std::println(std::cerr, "imsd: keeping IMS renewal deadlines across suspend");
         // The P-CSCF a fresh registration goes to: PCSCF= when set, else the
         // first address the bring-up read from the PDN's PCO
         // (PCSCF_DISCOVERED=); no baked-in default — carrier infrastructure.
@@ -1725,7 +1735,7 @@ public:
     }
     void Stop() {
         { std::scoped_lock g(cmdLock_); cmds_.push_back({Cmd::Kind::Stop, {}, {}}); }
-        quit_.store(true);
+        StopWakes();
     }
 
     // Called after the engine thread has joined. Release the media and
@@ -1818,9 +1828,10 @@ public:
             // on the loop's clock, whether or not another MESSAGE ever comes
             for (const auto& d : reassembler_.Purge(Mono(), SmsReassemblyMaxAge))
                 Log(std::format("sms: a concatenated text from {} (set {}, {} of {} segments held) dropped after {} min: the rest never came", d.from, d.ref, d.held, d.total, static_cast<int>(SmsReassemblyMaxAge / 60)));
-            MaybeRefresh();
+            const double resumed = managed_ && retainsBearer_ ? ResumedAt.exchange(0) : 0;
+            MaybeRefresh(resumed);
             MaybeReconnect();
-            MaybeResubscribe();
+            MaybeResubscribe(resumed);
             MaybeResendInvite();
             if (crlfKeepalive_ > 0 && !call_ && sip_.Alive() && Mono() - lastKa_ > crlfKeepalive_) { sip_.SendKeepalive(); lastKa_ = Mono(); }
             ReapMedia();
@@ -1995,6 +2006,7 @@ private:
     bool subPending_ = false;      // SUBSCRIBE sent, no final yet
     double subSentAt_ = 0;
     double subRetryAt_ = 0;        // a failed/ended subscription is renewed at this time (0: none due)
+    double subGrantedAt_ = 0;
     double subRenewAt_ = 0;        // the live subscription is subscribed anew at this time on the boot clock, ahead of its granted expiry (0: none)
     double subRetryDelay_ = 60;    // 60 s doubling to 10 min between failed SUBSCRIBEs
     int portPs_ = 0;          // P-CSCF protected server port (reconnect target)
@@ -2025,6 +2037,7 @@ private:
     double lastRefresh_ = 0;       // on the boot clock (Boot): the registration's lifetime runs at the network while the phone sleeps
     double lastKa_ = 0;            // on the steady clock (Mono)
     const bool retainsBearer_ = backend_.RetainsBearerOnSuspend();
+    std::mutex wakeLock_;
     imsd::Fd wakeTimer_{-1};         // CLOCK_BOOTTIME_ALARM (-2: the kernel gave none)
     double wakeAt_ = 0;            // the boot-clock time it was last armed for, fired or not (0: not armed)
     std::atomic<bool> quit_{false};
@@ -2065,9 +2078,22 @@ private:
     // The refresh's interval: half the granted lifetime (of 3600 s where none
     // was granted), within 120-1800 s (REFRESH_INTERVAL= sets it).
     double RefreshInterval() const {
-        if (const char* o = std::getenv("REFRESH_INTERVAL")) return std::atof(o);
         long exp = reg_.expiry ? reg_.expiry : 3600;
-        return std::max(120.0, std::min(exp * 0.5, 1800.0));
+        double interval = std::clamp(exp * 0.5, 120.0, 1800.0);
+        if (const char* o = std::getenv("REFRESH_INTERVAL")) {
+            double value = std::atof(o);
+            if (value > 0 && std::isfinite(value)) interval = value;
+        }
+        return imsd::engine::RefreshDelay(interval, reg_.expiry, managed_ && retainsBearer_);
+    }
+
+    // Drop the session's alarm as soon as the bus or engine reports loss.
+    // A SIP exchange may still be unwinding and trying to arm its guard.
+    void StopWakes() {
+        quit_.store(true);
+        std::scoped_lock lock(wakeLock_);
+        if (wakeTimer_.fd >= 0) close(std::exchange(wakeTimer_.fd, -1));
+        wakeAt_ = 0;
     }
 
     // The wake alarm. The registration's lifetime runs at the network while
@@ -2082,10 +2108,14 @@ private:
     // the phone is awake. Where the kernel gives no such timer the journal
     // says so once and the daemon runs without: awake, nothing differs.
     void ArmWake(double at) {
+        std::scoped_lock lock(wakeLock_);
+        if (quit_.load()) return;
         // The modem can disappear after userspace freezes. Cover the loop,
         // bring-up waits and network retries here. Pass zero through to
         // disarm the previous call or SMS guard when the session goes idle.
-        at = imsd::engine::WakeAlarmAt(at, call_ || smsOut_, retainsBearer_);
+        double addressDue = retainsBearer_ ? backend_.AddressRenewal() : 0;
+        if (addressDue > 0) addressDue = std::max(addressDue, Boot() + WakeHold);
+        at = imsd::engine::WakeAlarmAt(at, call_ || smsOut_, retainsBearer_, addressDue);
         if (wakeTrace_) TraceWake(at);
         if (wakeTimer_.fd == -2 || at == wakeAt_) return;
         if (wakeTimer_.fd < 0) {
@@ -2169,8 +2199,8 @@ private:
     // the loop's own arming takes over again (WakeDue).
     static constexpr double WakeNet = 30;
     struct Step {
-        explicit Step(Engine& engine) : e(engine) { e.steps_++; e.PostWork(true); e.netAlarm_(); }
-        ~Step() { e.steps_--; e.PostWork(false); }
+        explicit Step(Engine& engine) : e(engine) { e.steps_++; PostWork(true); e.netAlarm_(); }
+        ~Step() { e.steps_--; PostWork(false); }
         Step(const Step&) = delete;
         Step& operator=(const Step&) = delete;
         Engine& e;
@@ -2187,12 +2217,6 @@ private:
     // under it, and the loop arms again at the end of the turn it runs in.
     // It keeps the loop's hold through its wait, set anew every second.
     const std::function<void()> holdAlarm_ = [this] { ArmWake(Boot() + WakeHold); };
-    void PostWork(bool on) {
-        auto ev = std::make_unique<Event>();
-        ev->type = Event::Type::Work; ev->on = on;
-        PostEvent(std::move(ev));
-    }
-
     std::optional<Cmd> PopCmd() {
         std::scoped_lock g(cmdLock_);
         if (cmds_.empty()) return std::nullopt;
@@ -2973,10 +2997,11 @@ private:
     }
 
     // ---- keepalive refresh (only while idle) ------------------------------
-    void MaybeRefresh() {
+    void MaybeRefresh(double resumed) {
         if (call_ || reg_.callid.empty()) return;
         if (!sip_.Alive()) return;   // MaybeReconnect owns dead-flow recovery
-        if (Boot() - lastRefresh_ < RefreshInterval()) return;
+        double due = lastRefresh_ + RefreshInterval();
+        if (!imsd::engine::RenewalDue(Boot(), lastRefresh_, due, resumed)) return;
         Step step(*this);
         try {
             RefreshPani();
@@ -2986,6 +3011,8 @@ private:
             PersistState(reg_, route_, ppi_, ctx_.aor, ctx_.transport, pcscf_);
             Log(std::format("keepalive re-REGISTER ok (cseq {})", used));
             OnRegistered();
+            if (managed_ && retainsBearer_)
+                std::println(std::cerr, "imsd: IMS registration renewed{}", resumed && resumed < due ? " on early resume" : "");
         } catch (const RefusedError& e) {
             // The network refused the refresh: the recovery policy counts it
             // — a refusal with a Retry-After of at least a second, or a 401
@@ -3309,7 +3336,7 @@ private:
     // Leave through systemd, which runs ims-pdn-up.sh
     // again and registers on the PDN's own address.
     void RequestRestart(const std::string& why) {
-        quit_.store(true);
+        StopWakes();
         auto ev = std::make_unique<Event>();
         ev->type = Event::Type::Fatal; ev->text = why;
         PostEvent(std::move(ev));
@@ -3318,7 +3345,7 @@ private:
     // Leave cleanly: nothing to do (§7.3); the
     // unit stays inactive until the next boot or a manual start.
     void RequestIdle(const std::string& why) {
-        quit_.store(true);
+        StopWakes();
         auto ev = std::make_unique<Event>();
         ev->type = Event::Type::Idle; ev->text = why;
         PostEvent(std::move(ev));
@@ -3398,14 +3425,15 @@ private:
         subRetryAt_ = Mono() + wait;
         Log(std::format("reg-event: next SUBSCRIBE in {:.0f} s", wait));
     }
-    void MaybeResubscribe() {
+    void MaybeResubscribe(double resumed) {
         if (subPending_ && Mono() - subSentAt_ > 32) {   // Timer F: no final at all
             Log("reg-event SUBSCRIBE unanswered");
             subPending_ = false; subCallid_.clear();
             ScheduleResubscribe(0);
         }
         if (call_ || !registered_ || !sip_.Alive()) return;
-        if (!subCallid_.empty() && !subPending_ && subRenewAt_ > 0 && Boot() >= subRenewAt_) {
+        if (!subCallid_.empty() && !subPending_ &&
+            imsd::engine::RenewalDue(Boot(), subGrantedAt_, subRenewAt_, resumed)) {
             // the granted lifetime is running out: a new dialog (the S-CSCF
             // closes the previous one — KPN with noresource), on the same
             // registration
@@ -3423,7 +3451,8 @@ private:
     // end, or halfway through a shorter grant.
     void ArmSubscriptionRenewal(long expires) {
         double ahead = expires > 1200 ? expires - 600.0 : expires / 2.0;
-        subRenewAt_ = Boot() + std::max(ahead, 30.0);
+        subGrantedAt_ = Boot();
+        subRenewAt_ = subGrantedAt_ + imsd::engine::RefreshDelay(std::max(ahead, 30.0), expires, managed_ && retainsBearer_);
         Log(std::format("reg-event: subscription granted {} s; renewed in {:.0f} s", expires, subRenewAt_ - Boot()));
     }
 
@@ -4412,13 +4441,17 @@ int RunDaemon(bool session, imsd::Backend& backend, bool waitReady = false) {
     // thread. No GDBus round trip should stall call control or the SIP loop.
     std::jthread monitor;
     if (bearer) {
-        monitor = std::jthread([bearer, dev](std::stop_token stop) {
+        monitor = std::jthread([bearer, dev, &backend](std::stop_token stop) {
             auto onLink = [bearer, &dev] { return OnLink(dev, bearer->Address()); };
             while (!stop.stop_requested()) {
                 for (int i = 0; i < 20 && !stop.stop_requested(); ++i)
                     std::this_thread::sleep_for(std::chrono::milliseconds(100));
                 if (stop.stop_requested()) break;
+                double due = backend.AddressRenewal();
+                bool renewing = due > 0 && Boot() >= due;
+                if (renewing) PostWork(true);
                 bool healthy = bearer->Maintain(stop, onLink);
+                if (renewing) PostWork(false);
                 if (stop.stop_requested()) break;
                 if (!healthy) {
                     g_idle_add([](gpointer) -> gboolean {

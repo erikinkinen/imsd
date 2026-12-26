@@ -1762,7 +1762,8 @@ The daemon's own bring-up (`BringUp()` in `main.cpp`):
    3600 s where none was granted), within
    120–1800 s (`REFRESH_INTERVAL`), only while idle; the time runs
    through a suspend, and a sleeping phone is woken for it where imsd
-   has its wake alarm (§7.10).
+   has its wake alarm (§7.10). Retained managed sessions may renew
+   earlier to meet a short grant or reuse a resume (§7.10).
    Besides it an idle
    phone whose registration stands sends what its reg-event subscription
    needs (§7.4). The CRLF keepalive (RFC 5626 4.4.1) imsd sent every 30 s
@@ -2529,8 +2530,10 @@ SIGTERM and SIGINT wake an idle wait through a scoped eventfd.
 For a link-local handoff the same worker solicits the prefix again
 halfway through its preferred lifetime or 60 seconds before expiry,
 whichever comes later. The deadline uses `CLOCK_BOOTTIME`, including
-time asleep. The monitor sets no wake alarm and listens for router
-advertisements only during a solicitation.
+time asleep. The monitor publishes its next deadline to the engine for
+the session's shared alarm (§7.10). It requests the work inhibitor for
+a due renewal and listens for router advertisements only during a
+solicitation.
 On timeout the worker can retry after three seconds while the original
 lease remains valid. It checks the bearer, interface index, CCMNI mapping
 and installed address before and after the exchange. A matching /64
@@ -2744,6 +2747,10 @@ Lines the operator (and the scripts) look for, all prefixed `imsd: `:
   none, once until a call's lock is next given.
 - `no registration wake alarm (suspend releases the IMS bearer)` at
   engine startup when the backend requires power-off for suspend (§7.10).
+- `keeping IMS renewal deadlines across suspend` at managed session
+  startup when the driver retains the bearer. `IMS registration renewed`
+  follows a successful re-REGISTER, with `on early resume` when a wake
+  brought it forward.
 - `wake alarm: a sleeping phone is woken when the registration's refresh
   is due` when the alarm is first armed, `no wake alarm (…): a sleeping
   phone is not woken for the registration's refresh` where the kernel
@@ -3265,14 +3272,26 @@ must not be cut off by a suspend. This is what sees to that.
   awake seconds, and a registration lapsed on a phone that slept most
   of its two hours (§13).
 - **Bearer lifetime.** `Backend::RetainsBearerOnSuspend()` determines
-  whether idle deadlines can wake the phone. The current `mt6763-md1`
-  driver requires MD1 to be power gated before suspend. The bearer
-  monitor may first observe the loss on resume. At every arm, including
-  registration steps and recovery waits, `WakeAlarmAt` selects zero
-  for that profile unless a call or outgoing text is in flight. Zero
-  disarms any previous guard. The engine still checks its boot clock
-  while awake and the logind inhibitors apply to both kinds of backend.
-  The alarm timings below describe a bearer retained across sleep.
+  whether idle deadlines can wake the phone. On each managed handoff,
+  follow the selected IMS netdev through its WWAN parent to the platform
+  device. Require the expected driver and `suspend_retention` equal to
+  `1`. The driver keeps this choice stable for the session. A missing
+  attribute, unknown value or other driver means power-off suspend.
+  At every arm, including registration steps and recovery waits,
+  `WakeAlarmAt` selects zero for power-off unless a call or outgoing
+  text is in flight. Zero disarms any previous guard. The engine still
+  checks its boot clock while awake and the logind inhibitors apply in
+  both modes. On teardown `StopWakes` closes the timer before waiting for
+  the engine and monitor and prevents a pending exchange from rearming it.
+- **Retained managed sessions.** Keep at least half the grant or 120 s,
+  whichever is shorter, for retries after the scheduled REGISTER or
+  SUBSCRIBE renewal. On logind's `PrepareForSleep(false)`, consume the
+  boot-clock wake time once in the SIP loop. Bring forward a renewal in
+  the last tenth of its interval (maximum 120 s). Success starts a new
+  interval. Retry-After and recovery backoff are unaffected. Include
+  the IPv6 lease deadline in the same alarm when it comes first. The
+  monitor owns address changes and retries only while the lease is valid.
+  The timings below describe a bearer retained across sleep.
 - **A wake alarm.** A timer on `CLOCK_BOOTTIME_ALARM` (the kernel's alarm
   timer, which sets the RTC's alarm for a suspend; it takes
   `CAP_WAKE_ALARM`, which the service has) is armed at the end of every

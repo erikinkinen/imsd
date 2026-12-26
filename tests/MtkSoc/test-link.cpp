@@ -258,6 +258,7 @@ void RenewalTests() {
         Fake network;
         Link link(network.Ops());
         link.Configure(local, proxies, running);
+        Check(link.RenewalAt() == 0, "static address has no alarm");
         network.now += 24h;
         Check(link.Maintain(running, owned) == Current && !network.sent && network.commands.size() == 4,
               "static address has no lease");
@@ -267,18 +268,22 @@ void RenewalTests() {
         network.lifetime = 600;
         Link link(network.Ops());
         link.Configure("fe80::4", proxies, running);
+        Check(link.RenewalAt() == 540, "lease schedules the alarm one minute before expiry");
         network.now += 539s;
         Check(link.Maintain(running, owned) == Current && network.sent == 1, "long lease");
         network.now += 1s;
         network.lifetime = 12;
         Check(link.Maintain(running, owned) == Renewed && network.commands.back().back() == "12",
               "apply reduced lifetime");
+        Check(link.RenewalAt() == 546, "renewal advances the address alarm");
         network.now += 6s;
         network.failSolicit = true;
         Check(link.Maintain(running, owned) == Retry && link.Usable(), "retry shortened lease");
+        Check(link.RenewalAt() == 549, "retry after three seconds");
         network.now += 6s;
         Check(!link.Usable() && link.Maintain(running, owned) == Lost && network.sent == 3,
               "silence cannot extend a shortened lease");
+        Check(link.RenewalAt() == 0, "expired lease cancels the address alarm");
     }
     {
         Fake network;
@@ -309,6 +314,7 @@ void RenewalTests() {
         Check(!link.Usable() && link.Maintain(running, owned) == Lost && network.sent == 4,
               "no resurrection after suspend past expiry");
         Check(link.Close() && network.commands.size() == 13, "one rollback after repeated renewals");
+        Check(link.RenewalAt() == 0, "no address alarm after close");
     }
     for (std::string_view failure : {"owner", "address", "index", "mapping", "missing", "cancel",
                                      "expired", "late", "withdrawn", "changed", "default", "write", "after",

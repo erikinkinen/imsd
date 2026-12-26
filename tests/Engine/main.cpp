@@ -1942,6 +1942,27 @@ int main() {
             Check(WakeAlarmAt(1030, true, retained) == 1030, "preserve in-call network guard");
         }
         Check(WakeAlarmAt(refresh, false, false) == 0, "clear hold after the last call or text");
+        Check(WakeAlarmAt(refresh, false, true, 1100) == 1100, "address renewal first");
+        Check(WakeAlarmAt(recovery, false, true, 1100) == recovery, "retry before address renewal");
+        Check(WakeAlarmAt(0, false, true, 1100) == 1100, "address renewal during a SIP wait");
+        Check(WakeAlarmAt(0, false, false, 1100) == 0, "do not wake for a lost lease");
+        Check(WakeAlarmAt(1001.9, true, true, 1100) == 1001.9, "preserve call protection with a lease");
+    }
+
+    {
+        Check(RefreshDelay(1800, 3600, true) == 1800, "normal renewal");
+        Check(RefreshDelay(120, 60, true) == 30, "short grant leaves room for a retry");
+        Check(RefreshDelay(120, 60, false) == 120, "other backends keep their interval");
+        Check(RefreshDelay(600, 0, true) == 600, "no grant");
+        Check(RefreshDelay(900, 600, true) == 480, "leave two minutes for retries");
+        Check(!RenewalDue(2799, 1000, 2800, 0), "no early renewal while awake");
+        Check(!RenewalDue(2700, 1000, 2800, 2679), "an earlier resume cannot trigger renewal");
+        Check(RenewalDue(2681, 1000, 2800, 2680), "use a resume two minutes before the alarm");
+        Check(!RenewalDue(2800, 2681, 4481, 2680), "successful renewal replaces the old deadline");
+        Check(!RenewalDue(1053, 1000, 1060, 1053), "early window scales to a short interval");
+        Check(RenewalDue(1054, 1000, 1060, 1054), "renew during the last tenth");
+        Check(RenewalDue(1060, 1000, 1060, 0), "fallback alarm needs no resume signal");
+        Check(!RenewalDue(1060, 1000, 0, 1059), "cancelled renewal stays cancelled");
     }
 
     // ---- RegRecovery: the wake after a local wait. Awake, the next look is

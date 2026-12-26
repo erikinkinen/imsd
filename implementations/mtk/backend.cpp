@@ -16,6 +16,20 @@ import Imsd;
 
 namespace imsd::mtk_soc {
 
+// Follow the selected IMS netdev to its WWAN parent and then the modem.
+// A different instance of the same driver can have a different sleep mode.
+bool SuspendRetention(const std::filesystem::path& sysfs) {
+    auto modem = sysfs / "class/net" / Platform::ImsDevice / "device/device";
+    std::error_code ec;
+    if (!std::filesystem::equivalent(modem / "driver", sysfs / "bus/platform/drivers" / Platform::Driver, ec))
+        return false;
+    link::Fd fd(open((modem / Platform::SuspendRetention).c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+    if (fd.fd < 0) return false;
+    char value[3];
+    auto n = read(fd.fd, value, sizeof(value));
+    return (n == 1 || (n == 2 && value[1] == '\n')) && value[0] == '1';
+}
+
 Session::Session(std::function<bool()> stopping)
     : stopping_(std::move(stopping)), bearer_(stopping_) {}
 
@@ -28,6 +42,7 @@ void Session::Start(bool gen93, bool transportOnly, int waitFd, bool autoAttach)
     if (transportOnly) return;
     if (stopping_() || !bearer_.Healthy()) throw std::runtime_error("IMS bearer unavailable");
     local = network.Configure(bearer_.local, bearer_.servers, stopping_);
+    retained_ = SuspendRetention("/sys");
     if (!Healthy()) throw std::runtime_error("IMS link unavailable");
 }
 

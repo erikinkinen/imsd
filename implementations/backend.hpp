@@ -56,6 +56,8 @@ public:
     virtual ManagedBearer* Managed() { return nullptr; }
     // A bearer that survives system sleep still needs its registration renewed.
     virtual bool RetainsBearerOnSuspend() const { return true; }
+    // Same CLOCK_BOOTTIME seconds as the SIP deadlines. Zero for a static address.
+    virtual double AddressRenewal() const { return 0; }
     virtual bool MediaPolicy() const { return false; }
     virtual bool CloseMedia() { return true; }
 };

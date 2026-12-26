@@ -1164,9 +1164,38 @@ void Subscriptions() {
     std::puts("PASS AT activation with the second SIM selected and no Gen93 status file");
 }
 
+void RetentionTests() {
+    namespace fs = std::filesystem;
+    Temp sys;
+    fs::path root(sys.dir);
+    auto net = root / "class/net" / Device;
+    auto driver = root / "bus/platform/drivers/mt6763-md1";
+    fs::create_directories(net);
+    fs::create_directories(driver);
+    fs::create_directories(root / "wwan");
+    fs::create_directories(root / "selected");
+    fs::create_directories(root / "other");
+    fs::create_directory_symlink(root / "wwan", net / "device");
+    fs::create_directory_symlink(root / "selected", root / "wwan/device");
+    fs::create_directory_symlink(driver, root / "selected/driver");
+    fs::create_directory_symlink(driver, root / "other/driver");
+    fs::create_directory_symlink(root / "other", driver / "other");
+    sys.Put("other/suspend_retention", "1\n");
+    Check(!SuspendRetention(root), "ignore another modem and default to no retention");
+    for (auto value : {"0\n", "", "y\n", "10", "1\n1"}) {
+        sys.Put("selected/suspend_retention", value);
+        Check(!SuspendRetention(root), "power-off or unknown mode disarms alarm");
+    }
+    sys.Put("selected/suspend_retention", "1\n");
+    Check(SuspendRetention(root), "selected IMS modem retains its bearer");
+    fs::remove(root / "selected/driver");
+    fs::create_directory_symlink(root / "other", root / "selected/driver");
+    Check(!SuspendRetention(root), "unexpected driver");
+}
+
 void Platforms() {
     static_assert(Backend("mtk-soc") && Backend("mt6293") && !Backend("mtk") && !Backend("qmi"));
-    Check(!Session([] { return false; }).RetainsBearerOnSuspend(), "MD1 powers off for suspend");
+    Check(!Session([] { return false; }).RetainsBearerOnSuspend(), "no alarm before bearer selection");
     for (auto plugin : {"mtk-soc", "mtk"}) {
         Mock mock;
         mock.plugin = plugin;
@@ -1474,6 +1503,7 @@ int main() {
     MmsProfiles();
     Transport();
     Subscriptions();
+    RetentionTests();
     Platforms();
     Registration();
     Lifecycle();

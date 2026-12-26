@@ -368,10 +368,28 @@ export namespace imsd::engine {
         return recovering ? std::max(recoveryAt, now) : 0;
     }
 
+    // Keep retry time within even a short grant. An expiry of zero means
+    // the network gave no lifetime and the normal refresh interval applies.
+    constexpr double RefreshDelay(double interval, long expiry, bool retainedSession) {
+        if (!retainedSession || expiry <= 0) return interval;
+        return std::min(interval, expiry - std::min(120.0, expiry * 0.5));
+    }
+
+    // Use a recent resume to renew a little early. Continuous polling and
+    // wakeups before the last tenth of the interval keep the normal deadline.
+    constexpr bool RenewalDue(double now, double start, double deadline, double resumedAt) {
+        if (deadline <= 0) return false;
+        if (now >= deadline) return true;
+        return resumedAt > start && resumedAt <= now &&
+               resumedAt >= deadline - std::min(120.0, (deadline - start) * 0.1);
+    }
+
     // Apply this only to the kernel alarm. The boot-clock deadlines still
     // govern an awake phone, including one whose suspend was aborted.
-    constexpr double WakeAlarmAt(double deadline, bool busy, bool retainsBearer) {
-        return busy || retainsBearer ? deadline : 0;
+    constexpr double WakeAlarmAt(double deadline, bool busy, bool retainsBearer, double addressDue = 0) {
+        if (!retainsBearer) return busy ? deadline : 0;
+        if (addressDue > 0 && (deadline <= 0 || addressDue < deadline)) return addressDue;
+        return deadline;
     }
 
     // Parsed SDP answer needed to bring up the media leg. `codec` is one of

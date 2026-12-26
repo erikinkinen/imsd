@@ -125,6 +125,13 @@ original modem service, bearer or address ends the session, as does a
 withdrawn, changed or expired prefix. Start a new session to use a new
 prefix. A static address from the modem needs no renewal.
 
+On the current `mt6763-md1` driver, system suspend requires a powered-off
+modem. imsd refreshes the registration while awake and leaves no idle
+wake alarm for a bearer that suspend will release. ModemManager and imsd
+establish a new session after resume. Calls and outgoing texts retain
+their sleep protection. Backends that keep the bearer through suspend
+still schedule wakeups for renewal.
+
 For a firewall that requires per-call authorization, set
 `MT6293_RTP_POLICY=1` and provide a local policy service following
 AGENTS.md §7.6. imsd will wait for approval of the negotiated UDP flow

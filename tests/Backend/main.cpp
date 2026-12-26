@@ -189,6 +189,7 @@ int main() {
     try {
         Commands commands;
         imsd::qcom::Backend backend;
+        Check(backend.RetainsBearerOnSuspend(), "QMI keeps registration wake alarms");
         Selection(commands, backend);
         Card(commands, backend);
         Media(commands, backend);

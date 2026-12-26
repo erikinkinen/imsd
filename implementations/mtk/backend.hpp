@@ -26,6 +26,7 @@ public:
     std::string Interface() const override { return Device; }
     int MediaPort() const override { return Media::Port; }
     ManagedBearer* Managed() override { return this; }
+    bool RetainsBearerOnSuspend() const override { return Platform::RetainsBearerOnSuspend; }
     const std::string& Address() const override { return local; }
     Subscription Subscriber() const override;
     ProcResult ReadModem(const char* option) const override;

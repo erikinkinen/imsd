@@ -54,6 +54,8 @@ public:
         const std::atomic<bool>& stopping) = 0;
     // A daemon-owned PDN is torn down at exit and has no warm state.
     virtual ManagedBearer* Managed() { return nullptr; }
+    // A bearer that survives system sleep still needs its registration renewed.
+    virtual bool RetainsBearerOnSuspend() const { return true; }
     virtual bool MediaPolicy() const { return false; }
     virtual bool CloseMedia() { return true; }
 };

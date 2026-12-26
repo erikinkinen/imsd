@@ -16,8 +16,7 @@
 import std;
 import Imsd;
 
-#include "mtk/bearer.hpp"
-#include "mtk/link.hpp"
+#include "mtk/backend.hpp"
 
 namespace {
 using namespace imsd::mtk_soc;
@@ -1167,6 +1166,7 @@ void Subscriptions() {
 
 void Platforms() {
     static_assert(Backend("mtk-soc") && Backend("mt6293") && !Backend("mtk") && !Backend("qmi"));
+    Check(!Session([] { return false; }).RetainsBearerOnSuspend(), "MD1 powers off for suspend");
     for (auto plugin : {"mtk-soc", "mtk"}) {
         Mock mock;
         mock.plugin = plugin;

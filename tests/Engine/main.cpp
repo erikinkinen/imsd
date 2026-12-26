@@ -1927,6 +1927,23 @@ int main() {
         Check(WakeAt(1000, false, false, 0, 0, true, w.WakeTime(1000)) == 1000 + 21 * 60, "a throttled fresh registration: the alarm at the schedule's end, 21 min on");
     }
 
+    // The alarm must follow the suspend policy even for callers outside
+    // the main loop, such as a registration step waiting for a reply.
+    {
+        const auto refresh = WakeAt(1000, false, true, 2800, 0, false, 0);
+        const auto renewal = WakeAt(1000, false, true, 2800, 1300, false, 0);
+        const auto recovery = WakeAt(1000, false, false, 0, 0, true, 1005);
+        for (double at : {refresh, renewal, recovery, 1030.0, 0.0}) {
+            Check(WakeAlarmAt(at, false, true) == at, "retained bearer keeps its deadline");
+            Check(WakeAlarmAt(at, false, false) == 0, "power-off suspend disarms background alarms");
+        }
+        for (bool retained : {false, true}) {
+            Check(WakeAlarmAt(1001.9, true, retained) == 1001.9, "preserve call and SMS hold");
+            Check(WakeAlarmAt(1030, true, retained) == 1030, "preserve in-call network guard");
+        }
+        Check(WakeAlarmAt(refresh, false, false) == 0, "clear hold after the last call or text");
+    }
+
     // ---- RegRecovery: the wake after a local wait. Awake, the next look is
     // LocalRetry on; a sleeping phone is woken for it after as long again as
     // that kind of wait has lasted (no packet service: since the modem's

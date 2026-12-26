@@ -2742,6 +2742,8 @@ Lines the operator (and the scripts) look for, all prefixed `imsd: `:
   (§7.6): where no lock was held, no such line; `no sleep inhibitor from
   logind (…): asked again when it says a sleep is over` where logind gave
   none, once until a call's lock is next given.
+- `no registration wake alarm (suspend releases the IMS bearer)` at
+  engine startup when the backend requires power-off for suspend (§7.10).
 - `wake alarm: a sleeping phone is woken when the registration's refresh
   is due` when the alarm is first armed, `no wake alarm (…): a sleeping
   phone is not woken for the registration's refresh` where the kernel
@@ -3262,6 +3264,15 @@ must not be cut off by a suspend. This is what sees to that.
   its granted lifetime's end. In the releases up to 1.2.4 both counted
   awake seconds, and a registration lapsed on a phone that slept most
   of its two hours (§13).
+- **Bearer lifetime.** `Backend::RetainsBearerOnSuspend()` determines
+  whether idle deadlines can wake the phone. The current `mt6763-md1`
+  driver requires MD1 to be power gated before suspend. The bearer
+  monitor may first observe the loss on resume. At every arm, including
+  registration steps and recovery waits, `WakeAlarmAt` selects zero
+  for that profile unless a call or outgoing text is in flight. Zero
+  disarms any previous guard. The engine still checks its boot clock
+  while awake and the logind inhibitors apply to both kinds of backend.
+  The alarm timings below describe a bearer retained across sleep.
 - **A wake alarm.** A timer on `CLOCK_BOOTTIME_ALARM` (the kernel's alarm
   timer, which sets the RTC's alarm for a suspend; it takes
   `CAP_WAKE_ALARM`, which the service has) is armed at the end of every

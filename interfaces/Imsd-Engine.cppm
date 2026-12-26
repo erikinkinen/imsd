@@ -368,6 +368,12 @@ export namespace imsd::engine {
         return recovering ? std::max(recoveryAt, now) : 0;
     }
 
+    // Apply this only to the kernel alarm. The boot-clock deadlines still
+    // govern an awake phone, including one whose suspend was aborted.
+    constexpr double WakeAlarmAt(double deadline, bool busy, bool retainsBearer) {
+        return busy || retainsBearer ? deadline : 0;
+    }
+
     // Parsed SDP answer needed to bring up the media leg. `codec` is one of
     // imsd-media's: "AMR-WB", "AMR", "PCMA", "PCMU" (empty = none we play).
     // `dtmfPt` is the telephone-event payload type at the codec's clock

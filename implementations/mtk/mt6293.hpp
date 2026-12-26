@@ -12,6 +12,8 @@ namespace Management = gen93;
 
 inline constexpr char LegacyBackend[] = "mt6293";
 inline constexpr char Driver[] = "mt6763-md1";
+// md1_pm_notify() refuses suspend until MD1 is idle and power gated.
+inline constexpr bool RetainsBearerOnSuspend = false;
 inline constexpr char Controls[] = "/sys/kernel/debug/mt6763-md1";
 inline constexpr char ImsDevice[] = "ccmni-ims0";
 inline constexpr unsigned ProxyCount = 2;

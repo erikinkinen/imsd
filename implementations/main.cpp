@@ -59,6 +59,7 @@ import std;
 import Imsd;
 import ImsdBus;
 
+#include "io.hpp"
 #include "qcom/backend.hpp"
 
 #include "mtk/backend.hpp"
@@ -1573,6 +1574,8 @@ void PostEvent(std::unique_ptr<Event> ev) {
 class Engine : public imsd::provider::VoiceControl {
 public:
     Engine(imsd::Backend& backend, bool provideVoice) : provideVoice_(provideVoice), backend_(backend) {
+        if (!retainsBearer_)
+            std::println(std::cerr, "imsd: no registration wake alarm (suspend releases the IMS bearer)");
         // The P-CSCF a fresh registration goes to: PCSCF= when set, else the
         // first address the bring-up read from the PDN's PCO
         // (PCSCF_DISCOVERED=); no baked-in default — carrier infrastructure.
@@ -2021,7 +2024,8 @@ private:
     // timers
     double lastRefresh_ = 0;       // on the boot clock (Boot): the registration's lifetime runs at the network while the phone sleeps
     double lastKa_ = 0;            // on the steady clock (Mono)
-    int wakeFd_ = -1;              // the wake alarm, a timer on CLOCK_BOOTTIME_ALARM (-2: the kernel gave none)
+    const bool retainsBearer_ = backend_.RetainsBearerOnSuspend();
+    imsd::Fd wakeTimer_{-1};         // CLOCK_BOOTTIME_ALARM (-2: the kernel gave none)
     double wakeAt_ = 0;            // the boot-clock time it was last armed for, fired or not (0: not armed)
     std::atomic<bool> quit_{false};
     bool devMode_ = false;
@@ -2078,32 +2082,36 @@ private:
     // the phone is awake. Where the kernel gives no such timer the journal
     // says so once and the daemon runs without: awake, nothing differs.
     void ArmWake(double at) {
+        // The modem can disappear after userspace freezes. Cover the loop,
+        // bring-up waits and network retries here. Pass zero through to
+        // disarm the previous call or SMS guard when the session goes idle.
+        at = imsd::engine::WakeAlarmAt(at, call_ || smsOut_, retainsBearer_);
         if (wakeTrace_) TraceWake(at);
-        if (wakeFd_ == -2 || at == wakeAt_) return;
-        if (wakeFd_ < 0) {
+        if (wakeTimer_.fd == -2 || at == wakeAt_) return;
+        if (wakeTimer_.fd < 0) {
             // the timer can be had without an RTC behind it, and then
             // neither wakes the phone nor makes the kernel refuse a suspend:
             // the clock's resolution is what the kernel answers only with one
             timespec res{};
             if (clock_getres(CLOCK_BOOTTIME_ALARM, &res) != 0) {
                 Log("no wake alarm (no RTC that can wake the phone): a sleeping phone is not woken for the registration's refresh");
-                wakeFd_ = -2;
+                wakeTimer_.fd = -2;
                 return;
             }
-            wakeFd_ = timerfd_create(CLOCK_BOOTTIME_ALARM, TFD_CLOEXEC);
-            if (wakeFd_ < 0) {
+            wakeTimer_.fd = timerfd_create(CLOCK_BOOTTIME_ALARM, TFD_CLOEXEC);
+            if (wakeTimer_.fd < 0) {
                 Log(std::format("no wake alarm ({}): a sleeping phone is not woken for the registration's refresh", std::strerror(errno)));
-                wakeFd_ = -2;
+                wakeTimer_.fd = -2;
                 return;
             }
-            Log("wake alarm: a sleeping phone is woken when the registration's refresh is due");
+            if (retainsBearer_) Log("wake alarm: a sleeping phone is woken when the registration's refresh is due");
         }
         itimerspec its{};   // all zero disarms
         if (at > 0) {
             its.it_value.tv_sec = static_cast<time_t>(at);
             its.it_value.tv_nsec = static_cast<long>((at - std::floor(at)) * 1e9);
         }
-        if (timerfd_settime(wakeFd_, TFD_TIMER_ABSTIME, &its, nullptr) < 0) {
+        if (timerfd_settime(wakeTimer_.fd, TFD_TIMER_ABSTIME, &its, nullptr) < 0) {
             Log(std::format("wake alarm not set: {}", std::strerror(errno)));
             return;
         }
